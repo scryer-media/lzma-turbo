@@ -2,7 +2,7 @@
 
 ## 0.12.2 - 2026-11-30
 
-- The minimum supported Rust version is 1.94, down from 1.97.1. No code
+- The minimum supported Rust version is 1.95, down from 1.97.1. No code
   changed.
 
 ## 0.12.1 - 2026-11-20
