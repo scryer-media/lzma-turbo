@@ -10,7 +10,7 @@
 //! what CI runs: a changed or added blob that this file does not explain
 //! does not get in.
 //!
-//! Needs `xz` 5.8.3 on `PATH` (`.github/scripts/install-xz.sh` installs it);
+//! Needs `xz` 5.8.5 on `PATH` (`.github/scripts/install-xz.sh` installs it);
 //! another release may encode differently, so any other is refused.
 
 use std::{
@@ -20,9 +20,7 @@ use std::{
     process::{Command, ExitCode, Stdio},
 };
 
-use crate::{cmd::repo_root, rng::Rng};
-
-const XZ_VERSION: &str = "xz (XZ Utils) 5.8.3";
+use crate::{cmd::repo_root, fetch::XZ_VERSION, rng::Rng};
 
 /// LZMA1 (`.lzma`) streams of every source.
 const LZMA: &[(&str, &[&str])] = &[
@@ -77,17 +75,17 @@ pub fn vectors(mut args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match Command::new("xz").arg("--version").output() {
-        Ok(out) if String::from_utf8_lossy(&out.stdout).starts_with(XZ_VERSION) => {}
+    match xz_command().arg("--version").output() {
         Ok(out) => {
-            eprintln!(
-                "vectors: needs {XZ_VERSION}, found {}",
-                String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or("?")
-            );
-            return ExitCode::FAILURE;
+            let banner = String::from_utf8_lossy(&out.stdout);
+            let expected = format!("xz (XZ Utils) {XZ_VERSION}\nliblzma {XZ_VERSION}");
+            if !out.status.success() || !banner.lines().eq(expected.lines()) {
+                eprintln!(
+                    "vectors: needs xz and liblzma {XZ_VERSION}, got {}\n{banner}",
+                    out.status
+                );
+                return ExitCode::FAILURE;
+            }
         }
         Err(e) => {
             eprintln!("vectors: cannot run xz: {e}");
@@ -282,8 +280,14 @@ fn mixed() -> Vec<u8> {
     out
 }
 
+fn xz_command() -> Command {
+    let mut command = Command::new("xz");
+    command.env_remove("XZ_DEFAULTS").env_remove("XZ_OPT");
+    command
+}
+
 fn xz(options: &[&str], input: &Path) -> Result<Vec<u8>, String> {
-    let output = Command::new("xz")
+    let output = xz_command()
         .args(options)
         .arg("-c")
         .arg(input)

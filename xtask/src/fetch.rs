@@ -30,8 +30,8 @@ const JWASM_COMMIT: &str = "ac54827ff40b77ecd6e77ed0866a43fc60cd5fe1";
 
 /// XZ Utils, for its decoder test files. The same release, and so the same
 /// digest, that `.github/scripts/install-xz.sh` builds `xz` from.
-const XZ_VERSION: &str = "5.8.3";
-const XZ_SHA256: &str = "3d3a1b973af218114f4f889bbaa2f4c037deaae0c8e815eec381c3d546b974a0";
+pub(crate) const XZ_VERSION: &str = "5.8.5";
+const XZ_SHA256: &str = "7393bd41ebac79c9817547f27b599a55db5574978f5902453f5a9e6665fec789";
 
 /// The test files of XZ Utils 5.6.0 and 5.6.1 that carried the CVE-2024-3094
 /// payload. No clean release has them; if one ever appears in a tarball this

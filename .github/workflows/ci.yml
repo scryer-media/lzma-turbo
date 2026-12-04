@@ -943,6 +943,10 @@ jobs:
       - name: Install the pinned xz
         run: ./.github/scripts/install-xz.sh
       - name: Regenerate and compare
+        env:
+          # The vector generator must select its own check and block layout.
+          XZ_OPT: --check=none
+          XZ_DEFAULTS: --block-size=32KiB
         run: cargo xtask vectors --check
 
   # XZ Utils' own decoder test files, fetched from the pinned release and

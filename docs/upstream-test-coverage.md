@@ -4,7 +4,7 @@ Audited against 7-Zip SDK 26.03 at
 `0766b733fe3e06dd2a7f9a3cfbf2108ac73abd17` and XZ Utils 5.8.3.
 The XZ release archive SHA-256 is
 `3d3a1b973af218114f4f889bbaa2f4c037deaae0c8e815eec381c3d546b974a0`,
-already pinned in `xtask/src/fetch.rs`. The local source version header,
+at the time of the audit. The local source version header,
 `tests/Makefile.am`, test entry points, fixture manifest, generator and fuzz
 drivers were inspected. This inventory describes coverage, not a claim that
 every liblzma C API assertion has a Rust counterpart or has just been rerun.
@@ -16,6 +16,10 @@ The existing pinned XZ decoder corpus is fetched and verified rather than
 reimplemented from filenames: hand-crafted malformed inputs retain value.
 The audit compared all 77 upstream `.xz`/`.lzma` filenames and SHA-256 values
 with `tests/xz-utils.manifest`: no missing, additional or mismatched files.
+
+The current test oracle uses XZ Utils 5.8.5. All 77 audited files have the same
+SHA-256. The 5.8.5 manifest also covers two additional index cases and a
+PowerPC filter case, for 80 files in total.
 
 ## XZ test families
 
