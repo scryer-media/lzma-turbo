@@ -10,7 +10,7 @@
 //! `LZMA_TURBO_XZ_TESTS_REQUIRE` is set, as CI sets it.
 //!
 //! The manifest also carries, for each good file, the SHA-256 of what `xz`
-//! 5.8.3 decodes it to, so "decodes" means "to the same bytes as xz".
+//! 5.8.5 decodes it to, so "decodes" means "to the same bytes as xz".
 
 #![cfg(all(feature = "xz", any(feature = "crypto", feature = "native-crypto")))]
 

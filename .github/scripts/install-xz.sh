@@ -16,7 +16,7 @@
 # The version and its checksum are pinned, the way every action in these
 # workflows is pinned by SHA: a build tool fetched as "latest" over the network
 # is an unreviewed input, and this particular tarball has a history that makes
-# that more than a theoretical objection. 5.8.3 is well past the compromised
+# that more than a theoretical objection. 5.8.5 is well past the compromised
 # releases, and is the version the tests are known to pass against locally.
 #
 # Unix builds it from that tarball. The build is static-only. Installing a
@@ -30,9 +30,9 @@
 # is built by the same people from the same release.
 set -euo pipefail
 
-VERSION=5.8.3
-SHA256=3d3a1b973af218114f4f889bbaa2f4c037deaae0c8e815eec381c3d546b974a0
-WINDOWS_SHA256=8d0048ee51177b11ef1613959c2a268c951f4e7f6fb3706e681e00e34bb6d5e3
+VERSION=5.8.5
+SHA256=7393bd41ebac79c9817547f27b599a55db5574978f5902453f5a9e6665fec789
+WINDOWS_SHA256=af1b1e7a2fab7bece9ea8d3d65e8d944de572db079253ed0ce356fa95b2e4264
 BASE="https://github.com/tukaani-project/xz/releases/download/v${VERSION}"
 
 case "$(uname -s)" in

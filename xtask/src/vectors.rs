@@ -10,7 +10,7 @@
 //! what CI runs: a changed or added blob that this file does not explain
 //! does not get in.
 //!
-//! Needs `xz` 5.8.3 on `PATH` (`.github/scripts/install-xz.sh` installs it);
+//! Needs `xz` 5.8.5 on `PATH` (`.github/scripts/install-xz.sh` installs it);
 //! another release may encode differently, so any other is refused.
 
 use std::{
@@ -22,7 +22,7 @@ use std::{
 
 use crate::{cmd::repo_root, rng::Rng};
 
-const XZ_VERSION: &str = "xz (XZ Utils) 5.8.3";
+const XZ_VERSION: &str = "xz (XZ Utils) 5.8.5";
 
 /// LZMA1 (`.lzma`) streams of every source.
 const LZMA: &[(&str, &[&str])] = &[

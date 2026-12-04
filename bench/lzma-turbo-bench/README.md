@@ -31,7 +31,7 @@ repository. Pass `--repo` from anywhere else.
 
 | | Linux | macOS | Windows |
 | --- | --- | --- | --- |
-| `xz` | XZ Utils on `PATH`; `.github/scripts/install-xz.sh` builds the pinned 5.8.3 the tests use | `brew install xz`, or the same script | the project's release `xz.exe` on `PATH` or in `LZMA_TURBO_XZ` (the script fetches it under Git Bash) |
+| `xz` | XZ Utils on `PATH`; `.github/scripts/install-xz.sh` builds the pinned 5.8.5 the tests use | `brew install xz`, or the same script | the project's release `xz.exe` on `PATH` or in `LZMA_TURBO_XZ` (the script fetches it under Git Bash) |
 | 7-Zip | `toolchain --fetch-7zz` (runs `cargo xtask sevenzip`: the pinned official 26.03 `7zz` into `target/sevenzip`), or `7zz` on `PATH` | the same, or `brew install sevenzip` | the same, which installs the official `7za.exe`; a `7z.exe`/`7za.exe` on `PATH` or in `C:\Program Files\7-Zip` also works |
 | `7lzma` | optional: the LZMA SDK's `C/Util/Lzma`, built with `make -f makefile.gcc`, on `PATH` or in `LZMA_TURBO_7LZMA` | same | same, or leave it out |
 | `tar` | needed by `cargo xtask fixtures` | built in | built into Windows 10 and later |

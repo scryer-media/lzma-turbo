@@ -1,11 +1,11 @@
-# XZ Utils 5.8.3 tests/files: the .xz and .lzma half of its decoder test
+# XZ Utils 5.8.5 tests/files: the .xz and .lzma half of its decoder test
 # suite, 0BSD (tests/files/README). Not committed here: `cargo xtask xz-tests`
 # fetches the release tarball pinned by SHA-256, and copies out exactly the
-# files below after checking each one. 5.8.3 is years past the 5.6.0/5.6.1
+# files below after checking each one. 5.8.5 is years past the 5.6.0/5.6.1
 # releases whose test files carried the CVE-2024-3094 payload; those two
 # names are refused regardless.
 #
-# <file sha-256> <expected> <sha-256 of what xz 5.8.3 decodes it to, or -> <name>
+# <file sha-256> <expected> <sha-256 of what xz 5.8.5 decodes it to, or -> <name>
 #   good         decodes, to exactly those bytes
 #   bad          must fail
 #   unsupported  must be refused as unsupported
@@ -15,6 +15,7 @@
 9de843e125667ecf9b804469889bcea152758585c0e335a7dc15ed243ce83a50 bad - bad-0-empty-truncated.xz
 b7d60be0dd400c8d8b2a04094d297f4bbf563fd33041cf27ef6e9be74f7df829 bad - bad-0-footer_magic.xz
 3adb42fba230b3c09d2277adb7f3ba347f26c1831d4e9514d3068bd3bca9d2a4 bad - bad-0-header_magic.xz
+058244ddd11115c6ffa43c3e95820f9ecdae95db4c55a7f6400f7e59e78f952c bad - bad-0-index-1.xz
 ece3915eacdc4edc296f593b3cb2617cdd888315eada28dcb366a3fda131590a bad - bad-0-nonempty_index.xz
 14bbcda4f97f6d3583f36c6a4946d0d0dfb847653175d432ee275d5738d6d9b7 bad - bad-0cat-alone.xz
 bd3f4dfeae3f4ec3e778809e013859b6b291d18e067c8e9557cc0d4c1009f22e bad - bad-0cat-header_magic.xz
@@ -30,6 +31,7 @@ f7cc702ce7a2523e9718816b4a5983b05fa8acbb07341df2a5234ce1828731cb bad - bad-1-blo
 4f2de28e30a05d979c7b2db4ba4f4126e92563e3f591bef1508b0926dcf17fa8 bad - bad-1-check-crc32.xz
 d7218954fd4bd69eb77b545d8b2428ac35a984ff3bb015846b65d88b325ca219 bad - bad-1-check-crc64.xz
 f106a808e57ca48fa4a64b1913042c526c1d777f9eb1622a0857ce18ee34aba3 bad - bad-1-check-sha256.xz
+ad7f4bc132ce5b9ea9d5e34e1deb759027f02163eeab1ad74aa2b9a90afc5d36 bad - bad-1-index-huge-uncomp.xz
 b99d620ac64188c4af54e88c79404f153642bed63442a31b642942804f1e1785 bad - bad-1-lzma2-1.xz
 439870b79c45cc862f49a7a13e985b620f617924708d7a2de39826e0b2fff1af bad - bad-1-lzma2-10.xz
 917be0d82e2f4bdc0f00f0f2d9731ba2ea0b8c04c2f2ed21debbc31237d6e926 bad - bad-1-lzma2-11.xz
@@ -41,6 +43,7 @@ e063697abf2d7cbb7271eaffb064484095abbc2397268cbe11897dca8af52427 bad - bad-1-lzm
 ddd7b265fe96595408d72a6664ac3693de097c0d887a9419c5aff3a7fee83d5e bad - bad-1-lzma2-7.xz
 85c49abc062cddf535f41347edb368f702c442241ede7276c4d99b0051f19b0e bad - bad-1-lzma2-8.xz
 b193319df9c497d1bfa91c3e008cc4dcd27a4a5aef2ba2c27af73ce52381b578 bad - bad-1-lzma2-9.xz
+0c51bfa17fd1aa925d52348599ceb2fd009bc55d49516ea51d9f854aed705a40 bad - bad-1-powerpc-1.xz
 c65babcb94c3c175f2d8686391d2d0113fbc434fc8dca009e3f5d1ddf7c83d61 bad - bad-1-stream_flags-1.xz
 35ece04169f64180ba2b4fff03f80a3048ba11b3ef4e16a0ce8d9b5c32ce5e9c bad - bad-1-stream_flags-2.xz
 c59b030817cec49b51d1f1b8e9f06ff2535de25e2c4c07a3f45c197d0e3db949 bad - bad-1-stream_flags-3.xz
