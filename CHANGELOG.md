@@ -5,6 +5,8 @@
 and its 80 decoder fixtures. The reference CLI includes the optional LZMA end
 marker fix for chunked input reported in
 [tukaani-project/xz#260](https://github.com/tukaani-project/xz/issues/260).
+Vector generation verifies both the CLI and liblzma versions and ignores
+per-user XZ options so local settings cannot change the committed fixtures.
 
 ## 0.12.2 - 2026-11-30
 
