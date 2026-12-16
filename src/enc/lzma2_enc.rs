@@ -2425,6 +2425,31 @@ mod tests {
         assert_eq!(enc.threads_reduced_for(false), 1);
     }
 
+    /// An encoder whose match finder cannot be built costs all of memory,
+    /// not the finder's share of nothing: under a limit it runs one thread.
+    #[test]
+    fn a_finder_that_cannot_be_built_costs_all_of_memory() {
+        let props = LzmaEncProps::new().with_dict_size(u32::MAX);
+        let mut enc = Lzma2Encoder::new(&props).unwrap();
+        enc.set_block_size(1 << 33);
+        enc.set_threads(4);
+        enc.set_mem_limit(u64::MAX - 1);
+        // The largest dictionary the coder takes has tables past a 32-bit
+        // address space.
+        let per = enc.mem_usage_per_thread();
+        if usize::BITS < 64 {
+            assert_eq!(per, u64::MAX);
+            assert_eq!(enc.threads_reduced_for(false), 1);
+        } else {
+            assert!(per < u64::MAX);
+            assert_eq!(enc.threads_reduced_for(false), 4);
+        }
+        // A window whose kept bytes pass `u32::MAX` is past any target.
+        enc.coder.enc.dict_size = u32::MAX - crate::enc::consts::K_NUM_OPTS as u32;
+        assert_eq!(enc.coder.enc.mem_usage_for(false), u64::MAX);
+        assert_eq!(enc.coder.enc.mem_usage_for(true), u64::MAX);
+    }
+
     /// The memory limit brings the thread count down, and never below one.
     #[test]
     fn the_memory_limit_reduces_the_thread_count() {

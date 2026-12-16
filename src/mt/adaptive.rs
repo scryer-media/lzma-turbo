@@ -2951,6 +2951,50 @@ mod tests {
         assert!(d.holding() <= in_flight);
     }
 
+    /// Resetting the limit to none sheds parked buffers against what none
+    /// means on the target: nothing on 64-bit, 1 GiB on 32-bit.
+    #[test]
+    fn no_limit_sheds_parked_buffers_against_the_target_default() {
+        let mut stream = run(MIB, 1);
+        stream.extend_from_slice(&run(MIB, 2));
+        stream.push(0);
+        let mut d = decoder(2, 8 * MIB as u64);
+        for piece in stream.chunks(MIB / 4) {
+            hold(&mut d, piece);
+        }
+        d.end_of_input();
+        d.scan().unwrap();
+        for _ in 0..2 {
+            assert_eq!(d.dispatch().unwrap(), Dispatch::Sent);
+        }
+        while d.outstanding > 0 {
+            assert!(d.collect(true));
+        }
+        let mut left = usize::MAX;
+        d.emit(&mut |_, _| {}, &mut left);
+        let parked = d.parked_bytes();
+        assert!(parked >= 2 * MIB as u64);
+
+        // Under no limit what is parked stays where it fits.
+        d.set_memory_limit(u64::MAX);
+        assert_eq!(d.parked_bytes(), parked);
+
+        // Work held past 1 GiB leaves no room on a 32-bit target.
+        d.outstanding_bytes = 1 << 30;
+        d.set_memory_limit(u64::MAX);
+        if usize::BITS < 64 {
+            assert_eq!(d.parked_bytes(), 0);
+        } else {
+            assert_eq!(d.parked_bytes(), parked);
+        }
+        d.outstanding_bytes = 0;
+
+        // A lower limit sheds on either target.
+        let in_flight = d.held_bytes();
+        d.set_memory_limit(in_flight);
+        assert_eq!(d.parked_bytes(), 0);
+    }
+
     /// A run of LZMA2 stored chunks unpacking to `len` bytes: `0x01` for the
     /// first chunk, `0x02` after, at most 64 KiB a chunk.
     fn run(len: usize, seed: u8) -> Vec<u8> {

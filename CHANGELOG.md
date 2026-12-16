@@ -28,6 +28,9 @@ changed.
   the address space, where the count could wrap on a 32-bit target.
 - A block size near `u64::MAX` no longer overflows the encoder's thread
   planning.
+- An encoder whose match finder cannot be built reports its memory per
+  thread as `u64::MAX`, not the finder's share of nothing, so a memory limit
+  leaves it one thread.
 - Raise the crc-turbo requirement to 1.13.0, whose CRC-32 and CRC-64 use the
   CRC32 and PMULL instructions on 32-bit ARM.
 
