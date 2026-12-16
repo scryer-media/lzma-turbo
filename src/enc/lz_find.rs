@@ -700,7 +700,9 @@ impl MatchFinder {
 
         self.hash_mask = hs_cur;
 
-        let mut hash_size_sum = hs as usize + 1;
+        // Counted in `u64`: on a 32-bit target `hs + 1` and twice
+        // `historySize` can each pass `usize::MAX`.
+        let mut hash_size_sum = u64::from(hs) + 1;
         {
             let mut fixed_hash_size = 0;
             if self.num_hash_bytes > 2 && self.num_hash_bytes_min <= 2 {
@@ -709,7 +711,7 @@ impl MatchFinder {
             if self.num_hash_bytes > 3 && self.num_hash_bytes_min <= 3 {
                 fixed_hash_size += K_HASH3_SIZE;
             }
-            hash_size_sum += fixed_hash_size as usize;
+            hash_size_sum += u64::from(fixed_hash_size);
             self.fixed_hash_size = fixed_hash_size;
         }
 
@@ -720,18 +722,27 @@ impl MatchFinder {
         self.history_size = history_size;
         self.cyclic_buffer_size = new_cyclic_buffer_size;
 
-        let mut num_sons = new_cyclic_buffer_size as usize;
+        let mut num_sons = u64::from(new_cyclic_buffer_size);
         if self.kind.bt_mode() {
             num_sons <<= 1;
         }
         let mut new_size = hash_size_sum + num_sons;
         // C: "aligned size is not required here, but it can be better for some loops"
-        new_size = (new_size + NUM_REFS_ALIGN_MASK) & !NUM_REFS_ALIGN_MASK;
+        let mask = NUM_REFS_ALIGN_MASK as u64;
+        new_size = (new_size + mask) & !mask;
 
+        // C: `AllocRefs` refuses a table whose byte size does not fit
+        // `size_t`.
+        let too_big = |words: u64| {
+            usize::try_from(words)
+                .ok()
+                .filter(|&w| w <= isize::MAX as usize / core::mem::size_of::<u32>())
+                .ok_or(Error::Alloc)
+        };
         Ok(Plan {
             block_size,
-            hash_size_sum,
-            num_refs: new_size,
+            hash_size_sum: too_big(hash_size_sum)?,
+            num_refs: too_big(new_size)?,
         })
     }
 
@@ -1916,6 +1927,24 @@ mod tests {
             MatchTables::new(usize::MAX),
             Err(crate::Error::Alloc)
         ));
+    }
+
+    /// A 2 GiB history needs a son table of twice that many references,
+    /// more than a 32-bit `usize` counts: it is refused there before
+    /// anything is allocated, and sized in full on a 64-bit target.
+    #[test]
+    fn tables_too_large_for_the_target_are_refused_not_wrapped() {
+        let history = 1u32 << 31;
+        let mut mf = MatchFinder::new();
+        let plan = mf.plan(history, 1 << 12, 32, 274, u64::MAX);
+        #[cfg(target_pointer_width = "64")]
+        {
+            let plan = plan.unwrap();
+            assert!(plan.num_refs - plan.hash_size_sum >= 2 * (history as usize + 1));
+            assert_eq!(plan.num_refs % 16, 0);
+        }
+        #[cfg(target_pointer_width = "32")]
+        assert!(matches!(plan, Err(crate::Error::Alloc)));
     }
 
     #[test]

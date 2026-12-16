@@ -100,7 +100,8 @@ pub struct XzOptions {
     pub threads: usize,
     /// The most memory one block's dictionary may cost, in bytes. A stream
     /// that needs more fails with [`XzErrorKind::MemoryLimit`] rather than
-    /// allocating it.
+    /// allocating it. With none, the default, the parallel decoders on a
+    /// 32-bit target plan their workers for 1 GiB.
     pub memory_limit: u64,
     /// Whether to compute and compare each block's check. Turning it off
     /// decodes a stream whose check this build cannot compute, and saves the

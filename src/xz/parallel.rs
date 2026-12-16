@@ -40,7 +40,7 @@ struct Plan {
     block_in_stream: u64,
     file_offset: u64,
     unpacked_offset: u64,
-    unpacked_len: usize,
+    unpacked_len: u64,
     unpadded_size: u64,
     padded_size: u64,
     check: CheckType,
@@ -154,7 +154,7 @@ impl<R: Read + Seek> XzParallelReader<R> {
         let largest_out = blocks
             .iter()
             .filter(|b| !lent(&opts, b.unpacked_len))
-            .map(|b| b.unpacked_len as u64)
+            .map(|b| b.unpacked_len)
             .max()
             .unwrap_or(0);
         let largest_in = blocks.iter().map(|b| b.padded_size).max().unwrap_or(0);
@@ -169,9 +169,16 @@ impl<R: Read + Seek> XzParallelReader<R> {
         };
         // Degrade rather than fail: the decode runs with as many workers as
         // the limit pays for, down to one.
-        let affordable =
-            usize::try_from(opts.memory_limit / per_worker.max(1)).unwrap_or(usize::MAX);
-        let threads = want.min(affordable).min(blocks.len()).max(1);
+        let budget = crate::mt::mt_memory_budget(opts.memory_limit);
+        let affordable = usize::try_from(budget / per_worker.max(1)).unwrap_or(usize::MAX);
+        // A block no slice on this target can hold is never held: the
+        // decode runs on one thread, in the blocks' dictionaries.
+        let holdable = isize::try_from(largest_out).is_ok();
+        let threads = if holdable {
+            want.min(affordable).min(blocks.len()).max(1)
+        } else {
+            1
+        };
 
         // One thread gains nothing from holding a whole block: it decodes in
         // the block's dictionary instead, as `XzReader` does, and costs what
@@ -225,13 +232,14 @@ impl<R: Read + Seek> XzParallelReader<R> {
         // A held block over the window's ceiling is refused before anything
         // is decoded, and the allocator is never asked for it.
         if let Some(window) = &opts.window
-            && let Some(b) = blocks
-                .iter()
-                .find(|b| window.covers(b.unpacked_len) && !window.admits(b.unpacked_len))
+            && let Some(b) = blocks.iter().find(|b| {
+                lent(&opts, b.unpacked_len)
+                    && !usize::try_from(b.unpacked_len).is_ok_and(|len| window.admits(len))
+            })
         {
             return Err(XzError::in_block(
                 XzErrorKind::MemoryLimit {
-                    needed: b.unpacked_len as u64,
+                    needed: b.unpacked_len,
                     limit: window.max_len(),
                 },
                 b.stream,
@@ -244,6 +252,16 @@ impl<R: Read + Seek> XzParallelReader<R> {
                 XzErrorKind::MemoryLimit {
                     needed: per_worker,
                     limit: opts.memory_limit,
+                },
+                0,
+                0,
+            ));
+        }
+        if !holdable {
+            return Err(XzError::at(
+                XzErrorKind::MemoryLimit {
+                    needed: largest_out,
+                    limit: isize::MAX as u64,
                 },
                 0,
                 0,
@@ -306,7 +324,7 @@ impl<R: Read + Seek> XzParallelReader<R> {
     /// What the index says the file decodes to.
     #[must_use]
     pub fn uncompressed_size(&self) -> u64 {
-        self.blocks.iter().map(|b| b.unpacked_len as u64).sum()
+        self.blocks.iter().map(|b| b.unpacked_len).sum()
     }
 
     /// The per-block checks computed so far, in block order. Only collected
@@ -369,14 +387,15 @@ impl<R: Read + Seek> XzParallelReader<R> {
         if self.pool.spawned() < self.threads {
             self.pool.grow();
         }
-        let (out, window) = self.block_buf(plan.unpacked_len);
+        let unpacked_len = held_len(&plan)?;
+        let (out, window) = self.block_buf(unpacked_len);
         let job = XzJob {
             index: self.next_dispatch as u64,
             stream: plan.stream,
             block_in_stream: plan.block_in_stream,
             file_offset: plan.file_offset,
             unpacked_offset: plan.unpacked_offset,
-            unpacked_len: plan.unpacked_len,
+            unpacked_len,
             unpadded_size: plan.unpadded_size,
             bytes,
             check: plan.check,
@@ -419,14 +438,15 @@ impl<R: Read + Seek> XzParallelReader<R> {
                 self.src().seek(SeekFrom::Start(plan.file_offset))?;
             }
             self.pos = u64::MAX;
-            let (out, window) = self.block_buf(plan.unpacked_len);
+            let unpacked_len = held_len(&plan)?;
+            let (out, window) = self.block_buf(unpacked_len);
             let mut job = XzJob {
                 index: self.next_dispatch as u64,
                 stream: plan.stream,
                 block_in_stream: plan.block_in_stream,
                 file_offset: plan.file_offset,
                 unpacked_offset: plan.unpacked_offset,
-                unpacked_len: plan.unpacked_len,
+                unpacked_len,
                 unpadded_size: plan.unpadded_size,
                 bytes: self.spare_in.pop().unwrap_or_default(),
                 check: plan.check,
@@ -616,9 +636,23 @@ fn serial_cost<R: Read + Seek>(
     Some(dict + fixed)
 }
 
+/// A held block's length as its buffer's: `with_options` refused every
+/// held block that a slice on this target cannot hold.
+fn held_len(plan: &Plan) -> io::Result<usize> {
+    usize::try_from(plan.unpacked_len).map_err(|_| {
+        io::Error::from(XzError::at(
+            XzErrorKind::Lzma(crate::Error::InternalFailure),
+            plan.stream,
+            plan.file_offset,
+        ))
+    })
+}
+
 /// Whether a block's held buffer goes on the options' window memory.
-fn lent(opts: &XzOptions, unpacked_len: usize) -> bool {
-    opts.window.as_ref().is_some_and(|w| w.covers(unpacked_len))
+fn lent(opts: &XzOptions, unpacked_len: u64) -> bool {
+    opts.window
+        .as_ref()
+        .is_some_and(|w| unpacked_len > w.in_memory_limit())
 }
 
 /// Turns the indexes into the block list, checking the caller's caps against
@@ -646,13 +680,7 @@ fn plan_blocks(
             .map_err(|k| XzError::at(k, stream, s.stream_offset))?
             .ok_or_else(|| XzError::at(XzErrorKind::IndexMismatch, stream, s.stream_offset))?;
         for (i, e) in entries.iter().enumerate() {
-            let unpacked_len = usize::try_from(e.record.uncompressed_size).map_err(|_| {
-                XzError::at(
-                    XzErrorKind::TooMuchOutput { limit: 0 },
-                    stream,
-                    e.file_offset,
-                )
-            })?;
+            let unpacked_len = e.record.uncompressed_size;
             if e.record.uncompressed_size > opts.max_block_size {
                 return Err(XzError::in_block(
                     XzErrorKind::TooMuchOutput {
@@ -717,6 +745,99 @@ fn plan_blocks(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// `file`, a one-block stream, with its index saying the block decodes
+    /// to `unpacked` bytes.
+    #[cfg(feature = "enc")]
+    fn claiming(file: &[u8], unpacked: u64) -> Vec<u8> {
+        use crate::crc::crc32;
+        let footer = &file[file.len() - 12..];
+        let index_size = (u32::from_le_bytes(footer[4..8].try_into().unwrap()) as usize + 1) * 4;
+        let mut streams =
+            stream_table_charged(&mut Cursor::new(file), &mut MetaBudget::new(u64::MAX)).unwrap();
+        let record = streams[0].index.records.pop().unwrap();
+        let mut index = alloc::vec![0x00u8, 1];
+        for mut v in [record.unpadded_size, unpacked] {
+            while v >= 0x80 {
+                index.push((v as u8) | 0x80);
+                v >>= 7;
+            }
+            index.push(v as u8);
+        }
+        while index.len() % 4 != 0 {
+            index.push(0);
+        }
+        index.extend_from_slice(&crc32(&index).to_le_bytes());
+        let mut out = file[..file.len() - 12 - index_size].to_vec();
+        out.extend_from_slice(&index);
+        let mut tail = ((index.len() / 4 - 1) as u32).to_le_bytes().to_vec();
+        tail.extend_from_slice(&footer[8..10]);
+        out.extend_from_slice(&crc32(&tail).to_le_bytes());
+        out.extend_from_slice(&tail);
+        out.extend_from_slice(b"YZ");
+        out
+    }
+
+    /// A block the index says is larger than a 32-bit `usize` is planned
+    /// whole, not refused while the index is read.
+    #[cfg(feature = "enc")]
+    #[test]
+    fn a_block_past_the_address_space_is_planned_whole() {
+        let props = crate::LzmaEncProps::new()
+            .with_level(1)
+            .with_dict_size(4096);
+        let one = crate::encode_xz(&[7; 4096], &props, CheckType::Crc64, 4096).unwrap();
+        let file = claiming(&one, 5 << 30);
+        let mut budget = MetaBudget::new(u64::MAX);
+        let streams = stream_table_charged(&mut Cursor::new(&file), &mut budget).unwrap();
+        let blocks = plan_blocks(&streams, &XzOptions::default(), &mut budget).unwrap();
+        assert_eq!(blocks[0].unpacked_len, 5 << 30);
+    }
+
+    /// Four streams of one 400 MiB block: given no limit, a 32-bit target
+    /// holds the two 1 GiB pays for, a 64-bit one all four. A caller's limit
+    /// is the caller's on either.
+    #[cfg(feature = "enc")]
+    #[test]
+    fn with_no_limit_a_32_bit_target_holds_what_one_gib_pays_for() {
+        let props = crate::LzmaEncProps::new()
+            .with_level(1)
+            .with_dict_size(4096);
+        let one = crate::encode_xz(&[7; 4096], &props, CheckType::Crc64, 4096).unwrap();
+        let file = claiming(&one, 400 << 20).repeat(4);
+        let threads = |opts: XzOptions| {
+            XzParallelReader::with_options(Cursor::new(&file), opts.with_threads(4))
+                .unwrap()
+                .threads()
+        };
+        let unlimited = if usize::BITS == 64 { 4 } else { 2 };
+        assert_eq!(threads(XzOptions::default()), unlimited);
+        assert_eq!(threads(XzOptions::default().with_memory_limit(2 << 30)), 4);
+    }
+
+    /// On a 32-bit target such a block is decoded on one thread in its
+    /// dictionary, and refused with a typed error when it must be held.
+    #[cfg(all(feature = "enc", target_pointer_width = "32"))]
+    #[test]
+    fn a_block_past_the_address_space_is_never_held() {
+        let props = crate::LzmaEncProps::new()
+            .with_level(1)
+            .with_dict_size(4096);
+        let one = crate::encode_xz(&[7; 4096], &props, CheckType::Crc64, 4096).unwrap();
+        let file = claiming(&one, 5 << 30);
+        let opts = XzOptions::default().with_threads(4);
+        let r = XzParallelReader::with_options(Cursor::new(&file), opts.clone()).unwrap();
+        assert_eq!(r.threads(), 1);
+        let mut held = opts;
+        held.verified_output = true;
+        let err = XzParallelReader::with_options(Cursor::new(&file), held)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err.kind,
+            XzErrorKind::MemoryLimit { needed, .. } if needed == 5 << 30
+        ));
+    }
 
     #[test]
     fn bounded_single_worker_input_preserves_verified_delivery() {
@@ -917,7 +1038,7 @@ mod tests {
         let mut output = Vec::new();
         let error = r.read_to_end(&mut output).unwrap_err();
         assert!(error.get_ref().unwrap().is::<XzError>());
-        assert!(output.len() <= first.unpacked_len);
+        assert!(output.len() as u64 <= first.unpacked_len);
         let again = r.read(&mut [0; 1]).unwrap_err();
         assert_eq!(
             again.get_ref().unwrap().downcast_ref::<XzError>(),
@@ -1057,7 +1178,7 @@ mod tests {
                     stream: plan.stream,
                     block_in_stream: plan.block_in_stream,
                     file_offset: plan.file_offset,
-                    unpacked_len: plan.unpacked_len,
+                    unpacked_len: held_len(&plan).unwrap(),
                     res: Ok(()),
                     out: DicBuf::default(),
                     lent: false,

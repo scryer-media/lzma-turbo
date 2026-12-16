@@ -119,6 +119,22 @@ impl Lzma2Decoder {
     }
 }
 
+/// The memory a parallel decoder plans its workers against, from the
+/// caller's `limit`: that limit, or with none ([`u64::MAX`]) on a 32-bit
+/// target 1 GiB, which every core's blocks would otherwise outgrow. It only
+/// narrows the parallel decode; what no worker has room for is decoded on
+/// one thread, never refused.
+///
+/// C: the `sizeof(size_t) << 28` default of `memUseMax` in `XzDecMtProps_Init`
+/// and of `_memUsage` in `Lzma2Decoder.cpp`. The 64-bit default stays none.
+pub(crate) const fn mt_memory_budget(limit: u64) -> u64 {
+    if limit == u64::MAX && usize::BITS < 64 {
+        (core::mem::size_of::<usize>() as u64) << 28
+    } else {
+        limit
+    }
+}
+
 /// How a multi-threaded decode is to be run.
 ///
 /// C: `CLzma2DecMtProps`, reduced to the two knobs a caller actually turns.
@@ -130,14 +146,16 @@ pub struct Lzma2MtOptions {
     pub threads: usize,
     /// Upper bound, in bytes, on the memory the decoder may use for blocks in
     /// flight. The thread count is reduced until the plan fits, exactly as
-    /// 7-Zip's `CDecoder::Code` reduces it against `_memUsage`.
+    /// 7-Zip's `CDecoder::Code` reduces it against `_memUsage`. [`u64::MAX`]
+    /// is none, which on a 32-bit target plans for 1 GiB.
     pub memory_limit: u64,
 }
 
 impl Default for Lzma2MtOptions {
-    /// As many threads as the machine reports, and no memory cap.
+    /// As many threads as the machine reports, and no memory cap (1 GiB on a
+    /// 32-bit target).
     ///
-    /// A cap of [`u64::MAX`] means the thread count is whatever was asked for;
+    /// On a 64-bit target the thread count is then whatever was asked for;
     /// [`Lzma2ParallelDecoder::memory_estimate`] then says what that will
     /// cost, and a caller that cares sets a limit instead of guessing.
     fn default() -> Self {
@@ -207,7 +225,7 @@ fn plan(dict_prop: u8, options: &Lzma2MtOptions, window: Option<&WindowBacking>)
         _ => out_block_max,
     };
     let per_thread = out_ram + in_block_max + OVERHEAD_SIZE;
-    let ok_threads = options.memory_limit / per_thread;
+    let ok_threads = mt_memory_budget(options.memory_limit) / per_thread;
     let mut threads = options.threads as u64;
     if threads > ok_threads {
         threads = ok_threads;
@@ -1105,10 +1123,8 @@ mod tests {
         assert_eq!(mt_res.is_ok(), st_res.is_ok(), "{mt_res:?} {st_res:?}");
     }
 
-    #[test]
-    fn valid_blocks_stay_with_the_workers() {
-        // Three 1 MiB runs of stored chunks: each a block of the planned
-        // size, a few bytes a chunk over it in input.
+    /// Three 1 MiB runs of stored chunks, and what they decode to.
+    fn stored_runs() -> (Vec<u8>, Vec<u8>) {
         let mut stream = Vec::new();
         let mut plain = Vec::new();
         for r in 0..3u8 {
@@ -1122,8 +1138,55 @@ mod tests {
             }
         }
         stream.push(0);
+        (stream, plain)
+    }
+
+    #[test]
+    fn valid_blocks_stay_with_the_workers() {
+        // Each run a block of the planned size, a few bytes a chunk over it
+        // in input.
+        let (stream, plain) = stored_runs();
         let (out, replay, _, _) = threaded_pass(&stream);
         assert_eq!(replay, 0, "no block went to the tail");
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn no_limit_is_one_gib_on_a_32_bit_target_only() {
+        let want = if usize::BITS == 64 { u64::MAX } else { 1 << 30 };
+        assert_eq!(mt_memory_budget(u64::MAX), want);
+        assert_eq!(mt_memory_budget(u64::MAX - 1), u64::MAX - 1);
+        assert_eq!(mt_memory_budget(16), 16);
+    }
+
+    /// A 32 MiB dictionary plans 128 MiB blocks: 1 GiB pays for three
+    /// workers, so a 32-bit target asked for eight and given no limit runs
+    /// three, and decodes what one thread decodes.
+    #[test]
+    fn with_no_limit_a_32_bit_target_plans_the_workers_one_gib_pays_for() {
+        const PROP: u8 = 26;
+        let per_thread = (128 << 20) + (136 << 20) + OVERHEAD_SIZE;
+        let options = |memory_limit| Lzma2MtOptions {
+            threads: 8,
+            memory_limit,
+        };
+        let threads = |memory_limit| plan(PROP, &options(memory_limit), None).threads;
+        let unlimited = if usize::BITS == 64 { 8 } else { 3 };
+        assert_eq!(threads(u64::MAX), unlimited);
+        assert_eq!((1u64 << 30) / per_thread, 3);
+        // A caller's limit is the caller's, on either target.
+        assert_eq!(threads(2 << 30), 7);
+
+        let (stream, plain) = stored_runs();
+        let mt = Lzma2ParallelDecoder::new(PROP, &options(u64::MAX)).expect("props");
+        assert_eq!(mt.threads(), unlimited);
+        let mut out = Vec::new();
+        mt.decode(&stream[..], &mut out).expect("decode");
+        let mut st = Lzma2Decoder::new(PROP).expect("props");
+        let mut one = alloc::vec![0u8; plain.len()];
+        st.decode(&stream, &mut one, FinishMode::End)
+            .expect("decode");
+        assert_eq!(out, plain);
+        assert_eq!(one, plain);
     }
 }

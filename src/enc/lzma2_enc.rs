@@ -938,7 +938,11 @@ impl Lzma2Encoder {
         } else {
             0
         };
-        let bufs = (block + (block >> 10) + 16).saturating_add(copy);
+        // C: `Lzma2Enc_Encode2` refuses a `destBlockSize` that wraps; as a
+        // figure of memory it is all there is.
+        let bufs = block
+            .checked_add((block >> 10) + 16)
+            .map_or(u64::MAX, |dest| dest.saturating_add(copy));
         let _ = self.sync_coder();
         // A block coder prepares with `mem_prepare_direct`, which only the
         // threaded and inline finders (and so only `std`) take up.
@@ -967,7 +971,7 @@ impl Lzma2Encoder {
         let mut t = self.split_threads().1;
         if self.mem_limit != u64::MAX {
             let per = self.block_thread_mem(copies_input).max(1);
-            let fits = (self.mem_limit / per) as usize;
+            let fits = usize::try_from(self.mem_limit / per).unwrap_or(usize::MAX);
             t = t.min(fits.max(1));
         }
         // C: "if (numBlocks < t2) t2r = numBlocks", once the data size is
@@ -2405,6 +2409,20 @@ mod tests {
                 assert_eq!(got, want, "block {block_size}, {threads} threads");
             }
         }
+    }
+
+    /// A block size whose output buffer would pass `u64::MAX` costs all of
+    /// memory, and leaves one thread under any limit.
+    #[test]
+    fn a_block_size_near_u64_max_costs_all_of_memory() {
+        let props = LzmaEncProps::new().with_dict_size(1 << 20);
+        let mut enc = Lzma2Encoder::new(&props).unwrap();
+        enc.set_block_size(u64::MAX - 1);
+        enc.set_threads(4);
+        assert_eq!(enc.block_thread_mem(false), u64::MAX);
+        assert_eq!(enc.mem_usage_per_thread(), u64::MAX);
+        enc.set_mem_limit(u64::MAX - 1);
+        assert_eq!(enc.threads_reduced_for(false), 1);
     }
 
     /// The memory limit brings the thread count down, and never below one.
