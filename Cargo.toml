@@ -2,7 +2,7 @@
 name = "lzma-turbo"
 description = "LZMA and LZMA2 decoding in Rust, ported from the 7-Zip reference decoder for its speed"
 readme = "README.md"
-version = "0.12.2"
+version = "0.12.3"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -92,14 +92,14 @@ adaptive-stats = ["std"]
 
 [dependencies]
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
-crc-turbo = { version = "1.11.0", default-features = false, optional = true }
+crc-turbo = { version = "1.13.0", default-features = false, optional = true }
 sha2 = { version = "0.11.0", default-features = false, optional = true }
 
 # The tests checksum with the same libraries the native build of this crate
 # does: no hand-written CRC or SHA anywhere. Native-only, so they stay off the
 # wasm example build.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-crc-turbo = { version = "1.11.0", default-features = false, features = ["std"] }
+crc-turbo = { version = "1.13.0", default-features = false, features = ["std"] }
 sha2 = { version = "0.11.0" }
 
 # The two wasm guest examples are reference embeddings of the `hooks` seam:

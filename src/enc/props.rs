@@ -218,13 +218,14 @@ impl LzmaEncProps {
         self.level = level;
 
         if self.dict_size == 0 {
-            // C: the `sizeof(size_t)` terms, pinned to the 64-bit host.
+            // C: `sizeof(size_t) / 2`, so a 32-bit target stops at 64 MiB.
+            let half = (usize::BITS / 16) as i32;
             self.dict_size = if level as u32 <= 4 {
                 1u32 << (level * 2 + 16)
-            } else if level as u32 <= 8 {
+            } else if level <= half + 4 {
                 1u32 << (level + 20)
             } else {
-                1u32 << 28
+                1u32 << (half + 24)
             };
         }
 
@@ -384,4 +385,23 @@ pub(crate) fn check(props: &LzmaEncProps) -> Result<(), Error> {
     // builds `g_FastPos`. That bound is 2^33 here, beyond any `u32`, so the
     // check cannot fire and is not ported.
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LzmaEncProps;
+
+    /// C: `LzmaEncProps_Normalize` sizes the default dictionary of levels 5
+    /// and up by `sizeof(size_t)`: 256 MiB at level 9 on a 64-bit target, a
+    /// table no 32-bit process can address, and 64 MiB on a 32-bit one.
+    #[test]
+    fn default_dictionaries_follow_the_target_width() {
+        let dict = |level| LzmaEncProps::new().with_level(level).dict_size();
+        let wide = [16, 18, 20, 22, 24, 25, 26, 27, 28, 28];
+        let narrow = [16, 18, 20, 22, 24, 25, 26, 26, 26, 26];
+        let want = if usize::BITS == 64 { wide } else { narrow };
+        for (level, bits) in want.into_iter().enumerate() {
+            assert_eq!(dict(level as u32), 1 << bits, "level {level}");
+        }
+    }
 }

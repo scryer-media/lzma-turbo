@@ -413,7 +413,7 @@ impl Lzma2AdaptiveDecoder {
             #[cfg(feature = "adaptive-stats")]
             stats: Stats::default(),
             dict_prop,
-            memory_limit: options.memory_limit,
+            memory_limit: super::mt_memory_budget(options.memory_limit),
             threads: options.threads.max(1),
             read_ahead: 0,
             hand_back_waits: false,
@@ -1073,7 +1073,8 @@ impl Lzma2AdaptiveDecoder {
 
     /// Changes the limit [`Lzma2AdaptiveDecoder::held_bytes`] and
     /// [`Lzma2AdaptiveDecoder::parked_bytes`] are kept under, from the next
-    /// feed or dispatch onwards.
+    /// feed or dispatch onwards. [`u64::MAX`] is none, which on a 32-bit
+    /// target is 1 GiB, as for a new decoder.
     ///
     /// Parked capacity is given back at once, as far as the new limit needs:
     /// it is memory the decoder holds without having committed it, and a
@@ -1092,8 +1093,8 @@ impl Lzma2AdaptiveDecoder {
     /// fits the limit at all is decoded on the calling thread rather than
     /// waited on, as it would have been under that limit from the start.
     pub fn set_memory_limit(&mut self, limit: u64) {
-        self.memory_limit = limit;
-        let over = self.holding().saturating_sub(limit);
+        self.memory_limit = super::mt_memory_budget(limit);
+        let over = self.holding().saturating_sub(self.memory_limit);
         if over > 0 {
             self.shed_parked(over, true);
         }
@@ -2212,7 +2213,12 @@ impl Lzma2AdaptiveDecoder {
             self.refuse(Refusal::Busy);
             return Ok(Dispatch::Busy);
         }
-        let unpacked = usize::try_from(run.unpacked_len).map_err(|_| Error::Alloc)?;
+        // A run no buffer on this target can hold decodes in its dictionary.
+        let Ok(unpacked) = usize::try_from(run.unpacked_len) else {
+            stat!(self.stats.chase_too_big += 1;);
+            self.refuse(Refusal::TooLarge);
+            return Ok(Dispatch::Chase);
+        };
 
         // A run that cannot fit inside the limit at all is left to the
         // single-threaded path, which streams it out of its dictionary a
@@ -2661,6 +2667,40 @@ mod tests {
         }
     }
 
+    /// Given no limit, a 32-bit target keeps its runs in flight under
+    /// 1 GiB, set at the start or later. A caller's limit is the caller's.
+    #[test]
+    fn with_no_limit_a_32_bit_target_works_to_one_gib() {
+        let unlimited = if usize::BITS == 64 { u64::MAX } else { 1 << 30 };
+        let options = |memory_limit| Lzma2MtOptions {
+            threads: 8,
+            memory_limit,
+        };
+        let mut d = Lzma2AdaptiveDecoder::new(26, &options(u64::MAX)).unwrap();
+        assert_eq!(d.memory_limit, unlimited);
+        d.set_memory_limit(3 << 30);
+        assert_eq!(d.memory_limit, 3 << 30);
+        d.set_memory_limit(u64::MAX);
+        assert_eq!(d.memory_limit, unlimited);
+        let d = Lzma2AdaptiveDecoder::new(26, &options(3 << 30)).unwrap();
+        assert_eq!(d.memory_limit, 3 << 30);
+    }
+
+    /// A run longer than a 32-bit `usize` is chased, as one over the memory
+    /// limit is, rather than failing the decode.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn a_run_past_the_address_space_is_chased() {
+        let mut packed = run(2 * MIB, 1);
+        packed.extend_from_slice(&run(2 * MIB, 2));
+        packed.push(0);
+        let mut d = decoder(2, u64::MAX);
+        hold(&mut d, &packed);
+        d.scan().unwrap();
+        d.pending.front_mut().unwrap().unpacked_len = 1 << 32;
+        assert_eq!(d.dispatch().unwrap(), Dispatch::Chase);
+    }
+
     #[test]
     fn a_complete_lone_run_streams_without_a_whole_run_output() {
         let mut packed = run(4 * MIB + 17, 7);
@@ -2909,6 +2949,50 @@ mod tests {
         assert_eq!(d.parked_bytes(), 0);
         assert_eq!(d.held_bytes(), in_flight);
         assert!(d.holding() <= in_flight);
+    }
+
+    /// Resetting the limit to none sheds parked buffers against what none
+    /// means on the target: nothing on 64-bit, 1 GiB on 32-bit.
+    #[test]
+    fn no_limit_sheds_parked_buffers_against_the_target_default() {
+        let mut stream = run(MIB, 1);
+        stream.extend_from_slice(&run(MIB, 2));
+        stream.push(0);
+        let mut d = decoder(2, 8 * MIB as u64);
+        for piece in stream.chunks(MIB / 4) {
+            hold(&mut d, piece);
+        }
+        d.end_of_input();
+        d.scan().unwrap();
+        for _ in 0..2 {
+            assert_eq!(d.dispatch().unwrap(), Dispatch::Sent);
+        }
+        while d.outstanding > 0 {
+            assert!(d.collect(true));
+        }
+        let mut left = usize::MAX;
+        d.emit(&mut |_, _| {}, &mut left);
+        let parked = d.parked_bytes();
+        assert!(parked >= 2 * MIB as u64);
+
+        // Under no limit what is parked stays where it fits.
+        d.set_memory_limit(u64::MAX);
+        assert_eq!(d.parked_bytes(), parked);
+
+        // Work held past 1 GiB leaves no room on a 32-bit target.
+        d.outstanding_bytes = 1 << 30;
+        d.set_memory_limit(u64::MAX);
+        if usize::BITS < 64 {
+            assert_eq!(d.parked_bytes(), 0);
+        } else {
+            assert_eq!(d.parked_bytes(), parked);
+        }
+        d.outstanding_bytes = 0;
+
+        // A lower limit sheds on either target.
+        let in_flight = d.held_bytes();
+        d.set_memory_limit(in_flight);
+        assert_eq!(d.parked_bytes(), 0);
     }
 
     /// A run of LZMA2 stored chunks unpacking to `len` bytes: `0x01` for the

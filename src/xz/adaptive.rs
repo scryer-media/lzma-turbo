@@ -193,6 +193,13 @@ impl XzAdaptiveDecoder {
         ((self.buf.len() - self.cursor) as u64).saturating_add(self.held_block_bytes())
     }
 
+    /// What input and workers are kept under: the caller's limit, or with
+    /// none on a 32-bit target 1 GiB. A block's dictionary is checked
+    /// against the caller's own.
+    fn budget(&self) -> u64 {
+        crate::mt::mt_memory_budget(self.opts.memory_limit)
+    }
+
     fn held_block_bytes(&self) -> u64 {
         // Only bytes in RAM count: a block on caller memory holds its packed
         // bytes alone.
@@ -278,10 +285,13 @@ impl XzAdaptiveDecoder {
         if data.is_empty() || self.state == State::Done {
             return Ok(0);
         }
-        let room = self
-            .opts
-            .memory_limit
-            .saturating_sub(self.in_flight_bytes());
+        // An index is buffered whole, under the caller's own limit.
+        let limit = if self.state == State::Index {
+            self.opts.memory_limit
+        } else {
+            self.budget()
+        };
+        let room = limit.saturating_sub(self.in_flight_bytes());
         let take = usize::try_from(room).unwrap_or(usize::MAX).min(data.len());
         // A limit smaller than one buffer would otherwise deadlock; the chase
         // streams, so progress never needs a large buffer.
@@ -429,7 +439,7 @@ impl XzAdaptiveDecoder {
                     // still coming and there is room to hold it.
                     if self.outstanding > 0
                         && !self.input_done
-                        && self.in_flight_bytes() < self.opts.memory_limit
+                        && self.in_flight_bytes() < self.budget()
                     {
                         progress |= did;
                         return Ok(if progress {
@@ -642,11 +652,12 @@ impl XzAdaptiveDecoder {
         let padding = (4 - (packed % 4)) % 4;
         let unpadded = header_size as u64 + packed + self.check_size as u64;
         let padded = header_size as u64 + packed + padding + self.check_size as u64;
-        let Ok(padded_usize) = usize::try_from(padded) else {
-            return Err(self.err(XzErrorKind::SizeMismatch));
-        };
-        let Ok(unpacked_len) = usize::try_from(unpacked) else {
-            return Err(self.err(XzErrorKind::SizeMismatch));
+        // A block no buffer on this target can hold is the chase's, as one
+        // over the memory limit is.
+        let (Ok(padded_usize), Ok(unpacked_len)) =
+            (usize::try_from(padded), usize::try_from(unpacked))
+        else {
+            return Ok(Dispatch::No);
         };
         if self.avail().len() < padded_usize {
             // Not all of it has arrived. Waiting is right while there is still
@@ -655,7 +666,7 @@ impl XzAdaptiveDecoder {
             // memory limit has been reached, because then no more input can be
             // accepted and waiting would be waiting forever. The chase decodes
             // as it reads, so it always makes progress.
-            let starved = self.in_flight_bytes() >= self.opts.memory_limit;
+            let starved = self.in_flight_bytes() >= self.budget();
             return Ok(if self.input_done || starved {
                 Dispatch::No
             } else {
@@ -688,11 +699,10 @@ impl XzAdaptiveDecoder {
         // would make room for it, so it is chased, which decodes in the
         // block's dictionary under the limit.
         let cost = in_ram(window.is_some(), unpacked_len).saturating_add(padded);
-        if cost > self.opts.memory_limit {
+        if cost > self.budget() {
             return Ok(Dispatch::No);
         }
-        if held_blocks > 0 && self.held_block_bytes().saturating_add(cost) > self.opts.memory_limit
-        {
+        if held_blocks > 0 && self.held_block_bytes().saturating_add(cost) > self.budget() {
             return Ok(Dispatch::Busy);
         }
 
@@ -1230,6 +1240,58 @@ mod admission_tests {
         done.res.unwrap();
         assert_eq!(done.bytes.capacity(), padded);
         assert_eq!(&done.out[..4096], &[7; 4096]);
+    }
+
+    /// Given no limit, a 32-bit target keeps its workers under 1 GiB, and a
+    /// block that alone costs more is chased. A caller's limit is the
+    /// caller's on either target.
+    #[cfg(feature = "enc")]
+    #[test]
+    fn with_no_limit_a_32_bit_target_chases_a_block_past_one_gib() {
+        let unlimited = if usize::BITS == 64 { u64::MAX } else { 1 << 30 };
+        assert_eq!(
+            XzAdaptiveDecoder::new(XzOptions::default()).budget(),
+            unlimited
+        );
+        let set = XzAdaptiveDecoder::new(XzOptions::default().with_memory_limit(3 << 30));
+        assert_eq!(set.budget(), 3 << 30);
+
+        let props = crate::LzmaEncProps::new()
+            .with_level(1)
+            .with_dict_size(4096);
+        let archive = crate::encode_xz(&[7; 4096], &props, CheckType::Crc64, 4096).unwrap();
+        let header_size = super::super::block::header_size_from_first_byte(archive[12]).unwrap();
+        let header = BlockHeader::parse(&archive[12..12 + header_size]).unwrap();
+        let packed = header.compressed_size.unwrap();
+        let padded = header_size + packed as usize + (4 - packed as usize % 4) % 4 + 8;
+        let mut dec = XzAdaptiveDecoder::new(XzOptions::default().with_threads(2));
+        dec.flags.check = CheckType::Crc64;
+        dec.check_size = 8;
+        dec.buf = archive[12..12 + padded].to_vec();
+        if usize::BITS < 64 {
+            assert!(matches!(
+                dec.try_dispatch(header_size, packed, 1100 << 20).unwrap(),
+                Dispatch::No
+            ));
+        }
+    }
+
+    /// A block whose header declares more output than a 32-bit `usize`
+    /// holds goes to the chase, which decodes it in its dictionary.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn a_block_past_the_address_space_is_chased() {
+        let mut dec = XzAdaptiveDecoder::new(XzOptions::default().with_threads(2));
+        dec.flags.check = CheckType::Crc64;
+        dec.check_size = 8;
+        assert!(matches!(
+            dec.try_dispatch(12, 4096, 1 << 32).unwrap(),
+            Dispatch::No
+        ));
+        assert!(matches!(
+            dec.try_dispatch(12, 1 << 32, 4096).unwrap(),
+            Dispatch::No
+        ));
     }
 
     /// Feeds `file` `step` bytes at a time and drains after every feed,

@@ -8,6 +8,32 @@ marker fix for chunked input reported in
 Vector generation verifies both the CLI and liblzma versions and ignores
 per-user XZ options so local settings cannot change the committed fixtures.
 
+## 0.12.3 - 2026-12-16
+
+32-bit targets. Nothing changes on a 64-bit target, and no public item
+changed.
+
+- With no memory limit set, the parallel LZMA2 and `.xz` decoders on a 32-bit
+  target plan their workers for 1 GiB, as 7-Zip's decoders do
+  (`sizeof(size_t) << 28`). The limit only narrows the parallel decode: what
+  no worker has room for is decoded on one thread, never refused. A limit the
+  caller sets is used as given.
+- A block or run whose declared size does not fit `usize` is decoded on one
+  thread in its dictionary. `XzParallelReader` plans a stream with such a
+  block on one thread, and refuses it with `MemoryLimit` only where it would
+  have to hold the block whole.
+- The encoder's default dictionary at levels 7 to 9 is 64 MiB on a 32-bit
+  target, as in 7-Zip (`sizeof(size_t) / 2`).
+- The match finder returns `Error::Alloc` for a table whose size does not fit
+  the address space, where the count could wrap on a 32-bit target.
+- A block size near `u64::MAX` no longer overflows the encoder's thread
+  planning.
+- An encoder whose match finder cannot be built reports its memory per
+  thread as `u64::MAX`, not the finder's share of nothing, so a memory limit
+  leaves it one thread.
+- Raise the crc-turbo requirement to 1.13.0, whose CRC-32 and CRC-64 use the
+  CRC32 and PMULL instructions on 32-bit ARM.
+
 ## 0.12.2 - 2026-11-30
 
 - The minimum supported Rust version is 1.95, down from 1.97.1. No code

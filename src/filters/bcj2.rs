@@ -1242,7 +1242,9 @@ mod tests {
         let src = code_like(0x1234_5678, 4096);
         let s = encode_to_streams(&src);
         let most = s.main.len() + s.call.len() + s.jump.len();
-        for orig_size in [most + 1, 1 << 40, usize::MAX] {
+        // A tebibyte, or half the address space on a 32-bit target.
+        let large = 1usize.checked_shl(40).unwrap_or(usize::MAX >> 1);
+        for orig_size in [most + 1, large, usize::MAX] {
             assert_eq!(
                 decode_to_vec(&s.main, &s.call, &s.jump, &s.rc, orig_size),
                 Err(Bcj2Error::Data),
