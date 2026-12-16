@@ -1094,7 +1094,7 @@ impl Lzma2AdaptiveDecoder {
     /// waited on, as it would have been under that limit from the start.
     pub fn set_memory_limit(&mut self, limit: u64) {
         self.memory_limit = super::mt_memory_budget(limit);
-        let over = self.holding().saturating_sub(limit);
+        let over = self.holding().saturating_sub(self.memory_limit);
         if over > 0 {
             self.shed_parked(over, true);
         }
