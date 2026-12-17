@@ -64,7 +64,7 @@ fn get_u16le(d: &[u8], i: usize) -> u32 {
 }
 
 #[inline]
-#[cfg(any(not(target_arch = "x86_64"), test))]
+#[cfg(any(not(any(target_arch = "x86", target_arch = "x86_64")), test))]
 fn set_u16le(d: &mut [u8], i: usize, v: u16) {
     d[i..i + 2].copy_from_slice(&v.to_le_bytes());
 }
@@ -511,11 +511,11 @@ fn arm64_conv(data: &mut [u8], pc: u32, encoding: bool) -> usize {
     const MASK: u32 = (1 << 24) - (FLAG << 1);
     let lim = data.len() & !3;
     let words = data[..lim].chunks_exact_mut(4).enumerate();
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let mut words = words;
     // Search before conversion, as the SDK's scan/convert loops do. The
     // early-exit scan avoids evaluating both conversions for every SIMD lane.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let words = core::iter::from_fn(|| {
         words.find(|(_, instruction)| {
             let v = get_u32le(instruction, 0);
@@ -601,10 +601,10 @@ fn sparc_conv(data: &mut [u8], pc: u32, encoding: bool) -> usize {
     const FLAG: u32 = 1 << 22;
     let lim = data.len() & !3;
     let words = data[..lim].chunks_exact_mut(4).enumerate();
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let mut words = words;
     // C: BranchConv_SPARC's GetUi16a predicate, before GetBe32a conversion.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let words = core::iter::from_fn(|| {
         words.find(|(_, instruction)| matches!(get_u16le(instruction, 0) & 0xC0FF, 0x0040 | 0xC07F))
     });
@@ -625,16 +625,16 @@ fn sparc_conv(data: &mut [u8], pc: u32, encoding: bool) -> usize {
 }
 
 // C: Z7_UNLIKELY on the conversion arms in Bra.c. Preserve its branch
-// probabilities on x86-64; other targets retain their existing hints.
+// probabilities on x86; other targets retain their existing hints.
 #[inline(always)]
 fn rare_branch() {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     core::hint::cold_path();
 }
 
 /// C: `z7_BranchConv_ARMT_Dec` / `_Enc`.
 fn armt_conv(data: &mut [u8], pc: u32, encoding: bool) -> usize {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if encoding {
             armt_word_conv::<true>(data, pc)
@@ -642,14 +642,14 @@ fn armt_conv(data: &mut [u8], pc: u32, encoding: bool) -> usize {
             armt_word_conv::<false>(data, pc)
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     armt_bytewise_conv(data, pc, encoding)
 }
 
 // C: BranchConv_ARMT, with its overlapping halfword predicate read as one
 // word. A four-byte slice proves every load/store's bounds once. Advancing
 // two bytes on a miss and four on a hit preserves the SDK's consumed length.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn armt_word_conv<const ENCODING: bool>(data: &mut [u8], pc: u32) -> usize {
     let size = data.len() & !1;
     let mut rest = &mut data[..size];
@@ -674,7 +674,7 @@ fn armt_word_conv<const ENCODING: bool>(data: &mut [u8], pc: u32) -> usize {
     p
 }
 
-#[cfg(any(not(target_arch = "x86_64"), test))]
+#[cfg(any(not(any(target_arch = "x86", target_arch = "x86_64")), test))]
 fn armt_bytewise_conv(data: &mut [u8], pc: u32, encoding: bool) -> usize {
     let size = data.len() & !1;
     if size <= 2 {
@@ -997,7 +997,7 @@ pub fn riscv_encode(data: &mut [u8], pc: u32) -> usize {
 mod tests {
     use super::*;
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn thumb_word_pairs_match_the_sdk_bytewise_scan() {
         for first in 0u8..=255 {
