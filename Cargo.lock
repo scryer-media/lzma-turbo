@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "lzma-turbo"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "aws-lc-rs",
  "crc-turbo",

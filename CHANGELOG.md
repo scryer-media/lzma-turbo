@@ -8,6 +8,10 @@ marker fix for chunked input reported in
 Vector generation verifies both the CLI and liblzma versions and ignores
 per-user XZ options so local settings cannot change the committed fixtures.
 
+## 0.12.4 - 2026-12-16
+
+- 32-bit x86 uses the same BCJ conversion loops as x86-64.
+
 ## 0.12.3 - 2026-12-16
 
 32-bit targets. Nothing changes on a 64-bit target, and no public item
