@@ -15,7 +15,7 @@ mod vectors;
 use std::{env, process::ExitCode};
 
 const TASKS: &str = "\
-cargo xtask release     cut a release; see `cargo xtask release --help`
+cargo xtask release --dry-run  check locally; publish through GitHub Actions
 cargo xtask fixtures    generate the benchmark fixtures under bench/fixtures
 cargo xtask pre-commit  what .githooks/pre-commit runs
 cargo xtask asm-lab     build and verify the asm-lab decode-loop variants
