@@ -2555,6 +2555,38 @@ impl LzmaEnc {
         lit[..n].copy_from_slice(&save[..n]);
     }
 
+    /// Not in the C. Passes over the next `max` bytes of input without coding
+    /// them, when that many are waiting and their values are spread evenly enough that coding them
+    /// would save nothing, and returns how many: zero when it did not. The
+    /// match finder still takes them, so later input can match against them.
+    /// The coder's state is untouched, as after `restore_state`.
+    pub(crate) fn skip_flat_block(
+        &mut self,
+        stream: &mut dyn SeqInStream,
+        max: u32,
+    ) -> Result<u32, Error> {
+        if self.need_init {
+            self.mf.init(stream)?;
+            self.need_init = false;
+        }
+        self.check_errors()?;
+        if self.additional_offset != 0 {
+            return Ok(0);
+        }
+        let len = self.mf.get_num_available_bytes(stream).min(max);
+        if len < max {
+            return Ok(0);
+        }
+        let cur = self.mf.cur();
+        if !is_flat(&self.mf.window()[cur..cur + len as usize]) {
+            return Ok(0);
+        }
+        self.mf.skip(stream, len);
+        self.now_pos64 += u64::from(len);
+        self.check_errors()?;
+        Ok(len)
+    }
+
     /// C: `LzmaEnc_CodeOneMemBlock`, which re-initializes the range encoder
     /// for one LZMA2 chunk and reports how much it packed and unpacked.
     pub(crate) fn code_one_mem_block(
@@ -2592,6 +2624,19 @@ impl LzmaEnc {
         }
         res.map(|()| (written, false))
     }
+}
+
+/// Whether the byte values of `data` are spread so evenly that an order-0
+/// model has nothing to gain: the sum of squared counts within 3% of what a
+/// uniform source gives, about a third of a percent of entropy.
+fn is_flat(data: &[u8]) -> bool {
+    let mut counts = [0u32; 256];
+    for &byte in data {
+        counts[usize::from(byte)] += 1;
+    }
+    let squares: u64 = counts.iter().map(|&c| u64::from(c) * u64::from(c)).sum();
+    let len = data.len() as u64;
+    squares * 256 * 100 <= len * len * 103
 }
 
 /// C: `CLzmaEnc_SeqOutStreamBuf`, the bounded buffer `LzmaEnc_CodeOneMemBlock`

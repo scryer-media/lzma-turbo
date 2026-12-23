@@ -82,6 +82,122 @@ fn lzma2_round_trips_through_the_decoder() {
     }
 }
 
+/// A minimum chunk saving changes which chunks are stored and nothing else:
+/// the stream still decodes to the input, at any threshold, on one thread
+/// and on several, and a threshold nothing can meet stores every chunk.
+#[test]
+fn lzma2_with_a_minimum_chunk_saving_round_trips() {
+    let decode = |encoded: &[u8], prop: u8| {
+        let mut reader = Lzma2Reader::new(std::io::Cursor::new(encoded), prop).expect("reader");
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).expect("decode");
+        out
+    };
+    for base in [1, 5].map(|level| LzmaEncProps::new().with_level(level)) {
+        for (name, src) in corpus() {
+            let mut plain = Lzma2Encoder::new(&base).expect("encoder");
+            let sdk = plain.encode_to_vec(&src).expect("encode");
+            let mut last = sdk.len();
+            for per_mille in [1, 50, 500, 1000] {
+                let props = base.with_min_chunk_saving(per_mille);
+                let mut enc = Lzma2Encoder::new(&props).expect("encoder");
+                let encoded = enc.encode_to_vec(&src).expect("encode");
+                assert!(
+                    decode(&encoded, enc.properties()) == src,
+                    "{name} at {per_mille}"
+                );
+                assert!(
+                    encoded.len() >= last,
+                    "{name}: a higher bar made it smaller"
+                );
+                last = encoded.len();
+                if per_mille == 1000 {
+                    let mut at = 0;
+                    while encoded[at] != 0 {
+                        assert!(encoded[at] <= 2, "{name}: a chunk was compressed");
+                        let len = u16::from_be_bytes([encoded[at + 1], encoded[at + 2]]);
+                        at += 3 + usize::from(len) + 1;
+                    }
+                    assert_eq!(at + 1, encoded.len(), "{name}");
+                }
+
+                let (prop, threaded) =
+                    lzma_turbo::encode_lzma2_mt(&src, &props, 1 << 20, 3).expect("encode");
+                assert!(
+                    decode(&threaded, prop) == src,
+                    "{name} at {per_mille}, threaded"
+                );
+            }
+        }
+    }
+}
+
+/// Skipping chunks that look like the stored ones before them loses no
+/// bytes, whether the input is all noise, noise around text, or the same
+/// noise twice, and stores noise in about its own length.
+#[test]
+fn lzma2_with_the_flat_chunk_skip_round_trips() {
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut random = |len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    };
+    let all_noise = random(3 << 20);
+    let mut around_text = random(1 << 20);
+    around_text.extend(b"ember vale ".iter().cycle().take(1 << 20));
+    around_text.extend(random((1 << 20) + 4099));
+    let mut twice = random(2 << 20);
+    twice.extend_from_within(..);
+
+    for level in [1, 5] {
+        for bar in [0, 10] {
+            let props = LzmaEncProps::new()
+                .with_level(level)
+                .with_min_chunk_saving(bar)
+                .with_flat_chunk_skip(true);
+            for (name, src) in [
+                ("noise", &all_noise),
+                ("text", &around_text),
+                ("twice", &twice),
+            ] {
+                let mut enc = Lzma2Encoder::new(&props).expect("encoder");
+                let one = enc.encode_to_vec(src).expect("encode");
+                let (prop, many) =
+                    lzma_turbo::encode_lzma2_mt(src, &props, 1 << 20, 3).expect("encode");
+                let (_, alone) =
+                    lzma_turbo::encode_lzma2_mt(src, &props, 1 << 20, 1).expect("encode");
+                assert!(many == alone, "{name}: the thread count changed the bytes");
+                for (encoded, prop) in [(&one, enc.properties()), (&many, prop)] {
+                    let mut out = Vec::new();
+                    Lzma2Reader::new(std::io::Cursor::new(encoded), prop)
+                        .expect("reader")
+                        .read_to_end(&mut out)
+                        .expect("decode");
+                    assert!(&out == src, "{name} at level {level}, bar {bar}");
+                    assert!(
+                        encoded.len() < src.len() + (src.len() >> 10) + 16,
+                        "{name} at level {level}, bar {bar}: {} from {}",
+                        encoded.len(),
+                        src.len()
+                    );
+                }
+            }
+            let mut enc = Lzma2Encoder::new(&props).expect("encoder");
+            let text = enc.encode_to_vec(&around_text).expect("encode");
+            assert!(
+                text.len() < (2 << 20) + (1 << 16),
+                "the text was not compressed"
+            );
+        }
+    }
+}
+
 #[test]
 fn lzma2_rejects_lc_plus_lp_above_four() {
     let props = LzmaEncProps::new().with_lclppb(4, 1, 2);

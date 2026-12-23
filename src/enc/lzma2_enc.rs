@@ -111,7 +111,20 @@ pub(crate) struct Lzma2EncInt {
     src_pos: u64,
     /// C: `me->tempBufLzma`.
     temp: Vec<u8>,
+    /// [`LzmaEncProps::with_min_chunk_saving`], in thousandths.
+    min_chunk_saving: u16,
+    /// [`LzmaEncProps::with_flat_chunk_skip`].
+    flat_chunk_skip: bool,
+    /// How many chunks in a row were stored, up to [`FLAT_AFTER`].
+    stored_run: u8,
+    /// How many chunks were skipped since one was last tried.
+    skipped_run: u8,
 }
+
+/// Stored chunks in a row before the next is judged without being tried.
+const FLAT_AFTER: u8 = 2;
+/// Chunks skipped before one is tried whatever it looks like.
+const FLAT_RETRY: u8 = 15;
 
 impl Lzma2EncInt {
     /// C: `LzmaEnc_Create` plus `Lzma2EncInt_InitStream`'s property capture.
@@ -131,7 +144,47 @@ impl Lzma2EncInt {
             // C: tempBufLzma is allocated only for outStream; outBuf
             // destinations encode directly into their caller's storage.
             temp: Vec::new(),
+            min_chunk_saving: props.min_chunk_saving,
+            flat_chunk_skip: props.flat_chunk_skip,
+            stored_run: 0,
+            skipped_run: 0,
         })
+    }
+
+    /// Passes over the next chunk untried when the ones before it were
+    /// stored and it looks no different, and returns the stored chunk's
+    /// header and length; `None` when the chunk is to be tried.
+    fn skip_flat_chunk(
+        &mut self,
+        input: &mut dyn SeqInStream,
+    ) -> Result<Option<([u8; 3], usize)>, Error> {
+        if !self.flat_chunk_skip || self.stored_run < FLAT_AFTER || self.skipped_run >= FLAT_RETRY {
+            self.skipped_run = 0;
+            return Ok(None);
+        }
+        let len = self.enc.skip_flat_block(input, PACK_SIZE_MAX as u32)?;
+        if len == 0 {
+            self.skipped_run = 0;
+            return Ok(None);
+        }
+        self.skipped_run += 1;
+        let control = if self.src_pos == 0 {
+            CONTROL_COPY_RESET_DIC
+        } else {
+            CONTROL_COPY_NO_RESET
+        };
+        self.src_pos += u64::from(len);
+        let header = [control, ((len - 1) >> 8) as u8, (len - 1) as u8];
+        Ok(Some((header, len as usize)))
+    }
+
+    /// Whether a chunk of `unpack_size` bytes that packed to `pack_size`
+    /// is stored instead. C: `packSize + 2 >= unpackSize`, which is what
+    /// this is when no minimum saving was asked for.
+    fn does_not_pay(&self, pack_size: usize, unpack_size: u32) -> bool {
+        let unpack_size = unpack_size as usize;
+        let wanted = unpack_size * usize::from(self.min_chunk_saving) / 1000;
+        pack_size + wanted.max(2) >= unpack_size
     }
 
     /// C: `LzmaEnc_SetProps` on the encoder this coder already has, and
@@ -217,6 +270,10 @@ impl Lzma2EncInt {
         self.src_pos = 0;
         self.need_init_state = true;
         self.need_init_prop = true;
+        // A block is judged on its own chunks, so the bytes do not depend
+        // on which coder had the block before it.
+        self.stored_run = 0;
+        self.skipped_run = 0;
     }
 
     /// The head of [`Self::encode_mt1_stream`]'s block loop for a
@@ -397,6 +454,12 @@ impl Lzma2EncInt {
         if remaining < header_size {
             return Err(Error::Write);
         }
+        if let Some((chunk, len)) = self.skip_flat_chunk(input)? {
+            let at = self.enc.get_cur_buf() - len;
+            out.write(&chunk)?;
+            out.write(&self.enc.window()[at..at + len])?;
+            return Ok(out.written - start);
+        }
         let mut unpack_size = UNPACK_SIZE_MAX;
         self.enc.save_state();
         let (pack_size, overflowed) = self.enc.code_one_mem_block(
@@ -409,7 +472,8 @@ impl Lzma2EncInt {
         if unpack_size == 0 {
             return Ok(0);
         }
-        if overflowed || pack_size + 2 >= unpack_size as usize || pack_size > PACK_SIZE_MAX {
+        if overflowed || self.does_not_pay(pack_size, unpack_size) || pack_size > PACK_SIZE_MAX {
+            self.stored_run = (self.stored_run + 1).min(FLAT_AFTER);
             let mut remaining = unpack_size;
             let mut at = self.enc.get_cur_buf() - unpack_size as usize;
             while remaining != 0 {
@@ -447,6 +511,7 @@ impl Lzma2EncInt {
             header[5] = self.props_byte;
         }
         out.written += header_size + pack_size;
+        self.stored_run = 0;
         self.need_init_prop = false;
         self.need_init_state = false;
         self.src_pos += u64::from(unpack_size);
@@ -475,6 +540,12 @@ impl Lzma2EncInt {
         input: &mut dyn SeqInStream,
         out: &mut dyn SeqOutStream,
     ) -> Result<usize, Error> {
+        if let Some((chunk, len)) = self.skip_flat_chunk(input)? {
+            let at = self.enc.get_cur_buf() - len;
+            out.write(&chunk)?;
+            out.write(&self.enc.window()[at..at + len])?;
+            return Ok(3 + len);
+        }
         let lz_header_size = 5 + usize::from(self.need_init_prop);
         let mut unpack_size = UNPACK_SIZE_MAX;
 
@@ -501,7 +572,8 @@ impl Lzma2EncInt {
         }
 
         // C: the chunk did not pay for itself (or did not fit), so store it.
-        if overflowed || pack_size + 2 >= unpack_size as usize || pack_size > (1 << 16) {
+        if overflowed || self.does_not_pay(pack_size, unpack_size) || pack_size > (1 << 16) {
+            self.stored_run = (self.stored_run + 1).min(FLAT_AFTER);
             let mut written = 0usize;
             let mut remaining = unpack_size;
             // C: `LzmaEnc_GetCurBuf(p->enc) - unpackSize`.
@@ -548,6 +620,7 @@ impl Lzma2EncInt {
         out.write(&header[..lz_header_size])?;
         out.write(&self.temp[..pack_size])?;
 
+        self.stored_run = 0;
         self.need_init_prop = false;
         self.need_init_state = false;
         self.src_pos += u64::from(unpack_size);
