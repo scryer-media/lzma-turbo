@@ -36,6 +36,10 @@ pub struct LzmaEncProps {
     pub(crate) write_end_mark: bool,
     pub(crate) reduce_size: u64,
     pub(crate) num_threads: i32,
+    /// Not in the C: see [`LzmaEncProps::with_min_chunk_saving`].
+    pub(crate) min_chunk_saving: u16,
+    /// Not in the C: see [`LzmaEncProps::with_flat_chunk_skip`].
+    pub(crate) flat_chunk_skip: bool,
 }
 
 impl Default for LzmaEncProps {
@@ -63,6 +67,8 @@ impl LzmaEncProps {
             write_end_mark: false,
             reduce_size: u64::MAX,
             num_threads: -1,
+            min_chunk_saving: 0,
+            flat_chunk_skip: false,
         }
     }
 
@@ -187,6 +193,31 @@ impl LzmaEncProps {
     #[must_use]
     pub const fn with_fast_mode(mut self, fast: bool) -> Self {
         self.algo = !fast as i32;
+        self
+    }
+
+    /// LZMA2 only: store a chunk unless compressing it saves more than
+    /// `per_mille` thousandths of its size. A stored chunk decodes at the
+    /// speed of a copy, so input that barely compresses is read back far
+    /// faster for a little more output. Zero, the default, is the SDK's rule
+    /// and gives its bytes; any other value does not. The output is ordinary
+    /// LZMA2 either way. Values over 1000 are taken as 1000.
+    #[must_use]
+    pub const fn with_min_chunk_saving(mut self, per_mille: u16) -> Self {
+        self.min_chunk_saving = if per_mille > 1000 { 1000 } else { per_mille };
+        self
+    }
+
+    /// LZMA2 only: once two chunks in a row have been stored, store the
+    /// chunks after them without trying to compress them, for as long as
+    /// their bytes look evenly spread, and try one in sixteen anyway. Input
+    /// that does not compress is then written at close to the speed of a
+    /// copy. A chunk stored this way is one the match finder may have found
+    /// a copy of earlier in the stream, so the output can be larger than
+    /// without it, and it is never the SDK's bytes. Off by default.
+    #[must_use]
+    pub const fn with_flat_chunk_skip(mut self, skip: bool) -> Self {
+        self.flat_chunk_skip = skip;
         self
     }
 

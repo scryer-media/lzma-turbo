@@ -108,6 +108,13 @@ thread count does not change the output. A second match-finder thread inside
 one block (`LzmaEncProps::with_num_threads(2)`) is available too; as in
 7-Zip, that one can change the output bytes.
 
+Two LZMA2 settings trade the SDK's bytes for speed on input that barely
+compresses, and are off unless asked for. `with_min_chunk_saving` stores a
+chunk unless compressing it saves a given share of its size, and a stored
+chunk decodes at the speed of a copy. `with_flat_chunk_skip` stops trying to
+compress chunks that follow stored ones and look like them. The output is
+ordinary LZMA2 that any decoder reads.
+
 **Filters.** The branch converters for x86, ARM, ARM Thumb, ARM64, PowerPC,
 SPARC, IA-64 and RISC-V, BCJ2 and delta, in both directions. The `.xz`
 writer can use the branch converters and delta. BCJ2 has no `.xz` filter id,

@@ -83,7 +83,7 @@ pub(crate) fn get_matches_spec_n_2_reg(
         not(miri),
         any(
             target_arch = "x86_64",
-            all(target_arch = "aarch64", target_os = "macos")
+            all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))
         )
     ))]
     {
@@ -112,7 +112,7 @@ pub(crate) fn get_matches_spec_n_2_reg(
         match crate::kernel_ab::bt_variant() {
             0 => variant!(0),
             2 => variant!(2),
-            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
             3 => variant!(3),
             _ => {}
         }
@@ -137,13 +137,13 @@ pub(crate) fn get_matches_spec_n_2_reg(
 }
 
 /// The register-walk variant a build ships: `sdk_walk_arm64_negative` on
-/// macOS ARM64, `sdk_walk_faithful` on x86-64, and the portable pointer walk
-/// on every other ARM64 target (which every variant below 2 also selects on
-/// macOS ARM64).
+/// macOS and Linux ARM64, `sdk_walk_faithful` on x86-64, and the portable
+/// pointer walk on every other ARM64 target (which every variant below 2
+/// also selects on macOS and Linux ARM64).
 ///
 /// Variant numbers, per target:
 ///
-/// | `VARIANT` | x86-64                  | macOS ARM64              |
+/// | `VARIANT` | x86-64                  | macOS and Linux ARM64    |
 /// |-----------|-------------------------|--------------------------|
 /// | 0         | `sdk_walk`              | portable walk            |
 /// | 1         | `sdk_walk_faithful`     | portable walk            |
@@ -154,8 +154,10 @@ pub(crate) fn get_matches_spec_n_2_reg(
 /// Only the production variant is compiled into a build without `test` or
 /// `kernel-ab`; `crate::kernel_ab::bt_variant` maps `LZMA_TURBO_BT_ASM` onto
 /// the others.
-pub(crate) const PRODUCTION_VARIANT: u8 = if cfg!(all(target_arch = "aarch64", target_os = "macos"))
-{
+pub(crate) const PRODUCTION_VARIANT: u8 = if cfg!(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux")
+)) {
     4
 } else {
     1
@@ -252,7 +254,11 @@ pub(crate) fn get_matches_spec_n_2_reg_variant<const VARIANT: u8>(
             cyclic_buffer_size,
         );
     }
-    #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_os = "linux"),
+        not(miri)
+    ))]
     if (VARIANT == 2 || VARIANT == 3 || VARIANT == 4)
         && lim <= u32::MAX as usize
         && (!cfg!(debug_assertions) || cut_value != 0)
@@ -621,7 +627,7 @@ pub(crate) fn get_matches_spec_n_2_reg_variant<const VARIANT: u8>(
 /// Native differential tests cover mutations and refusals; Miri uses Rust.
 #[cfg(all(
     target_arch = "aarch64",
-    target_os = "macos",
+    any(target_os = "macos", target_os = "linux"),
     not(miri),
     any(test, feature = "kernel-ab")
 ))]
@@ -652,7 +658,7 @@ unsafe extern "C" fn sdk_walk_arm64(
 /// Requires the same A-F margins and integer guards as `sdk_walk_arm64`.
 #[cfg(all(
     target_arch = "aarch64",
-    target_os = "macos",
+    any(target_os = "macos", target_os = "linux"),
     not(miri),
     any(test, feature = "kernel-ab")
 ))]
@@ -677,12 +683,18 @@ unsafe extern "C" fn sdk_walk_arm64_wide(
 }
 
 /// SDK GetMatchesSpecN_2 negative-offset control flow ported to ARM64: the
-/// walk macOS ARM64 builds with `asm` ship.
+/// walk macOS and Linux ARM64 builds with `asm` ship. Its stack arguments
+/// sit at the same offsets under both ABIs: none is narrower than a slot
+/// except `cyclic_size`, which is read as 32 bits.
 ///
 /// # Safety
 /// Requires the same A-F margins and integer guards as `sdk_walk_arm64`.
 /// The native register-walk differential suite checks this port.
-#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux"),
+    not(miri)
+))]
 #[allow(clippy::too_many_arguments)]
 #[unsafe(naked)]
 unsafe extern "C" fn sdk_walk_arm64_negative(

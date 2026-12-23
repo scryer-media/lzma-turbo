@@ -88,6 +88,26 @@ compress to different bytes on a 32-bit host:
 This crate is 64-bit-first, and a compressor whose output depends on the width
 of the host's pointers is not one anybody wants.
 
+## What was added
+
+Two settings on `LzmaEncProps` that the SDK does not have. Both are off by
+default, apply to LZMA2 only, and give bytes that are not the SDK's; with both
+off the encoder is the port and nothing else.
+
+**A minimum chunk saving, `with_min_chunk_saving`.** The SDK stores a chunk
+when compressing it saved fewer than three bytes. This raises that bar to a
+share of the chunk, in thousandths. The chunk is still compressed first, so
+the encode costs the same; the gain is the decode, which copies a stored chunk.
+
+**The flat chunk skip, `with_flat_chunk_skip`.** After two stored chunks in a
+row within a block, the next 64 KiB is stored without being compressed when
+its byte values are spread about as evenly as a uniform source's (the sum of
+squared counts within 3%), and one chunk in sixteen is compressed anyway. The
+match finder still takes the skipped bytes, so later input can match against
+them, but a skipped chunk that repeats earlier data is stored all the same:
+the test is on byte values alone. The counts restart with each block, so the
+bytes do not depend on the thread count.
+
 **The progress callback.** `ICompressProgress` is not carried; there is no
 caller of it in this crate.
 
@@ -340,7 +360,8 @@ was reported as a data race, and removed again.
 settings taken from the input: `.lzma` back through `LzmaReader`, raw LZMA2
 back through `Lzma2Decoder`, and `.xz` back through `XzReader` — then the same
 `.xz` through a filter chain the input picks, back through all three readers,
-the adaptive one fed in chunks the input sizes. The same input is also encoded
+the adaptive one fed in chunks the input sizes. The input also picks the two chunk settings that are
+not the SDK's. The same input is also encoded
 at a block size and thread count the input picks, both as raw LZMA2 and as
 filtered `.xz`, and asserted to be byte for byte what one thread produces at
 that block size.

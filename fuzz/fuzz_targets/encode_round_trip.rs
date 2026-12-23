@@ -37,10 +37,15 @@ fuzz_target!(|data: &[u8]| {
     // A small dictionary keeps the fuzzer's memory flat and is the
     // interesting end anyway: it is where the window moves and normalizes.
     let dict_size = 1u32 << (12 + u32::from(cfg[1] % 8));
+    // The upper bits pick the two LZMA2 chunk settings that are not the
+    // SDK's; half the inputs leave both off.
+    let chunks = cfg[1] >> 3;
     let props = LzmaEncProps::new()
         .with_level(u32::from(cfg[2] % 10))
         .with_dict_size(dict_size)
-        .with_match_finder(finder);
+        .with_match_finder(finder)
+        .with_min_chunk_saving([0, 0, 0, 0, 5, 50, 500, 1000][usize::from(chunks & 7)])
+        .with_flat_chunk_skip(chunks & 24 == 24);
 
     // .lzma (LZMA-Alone).
     if let Ok(alone) = encode_lzma_alone(src, &props) {

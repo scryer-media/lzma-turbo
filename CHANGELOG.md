@@ -8,6 +8,27 @@ marker fix for chunked input reported in
 Vector generation verifies both the CLI and liblzma versions and ignores
 per-user XZ options so local settings cannot change the committed fixtures.
 
+## 0.12.5 - 2026-12-23
+
+Two opt-in LZMA2 encoder settings for input that barely compresses. Both are
+off by default, and the default output is unchanged.
+
+- `LzmaEncProps::with_min_chunk_saving(per_mille)` stores a chunk unless
+  compressing it saves more than that many thousandths of its size. A stored
+  chunk decodes at the speed of a copy.
+- `LzmaEncProps::with_flat_chunk_skip(true)` stores chunks without trying to
+  compress them once two in a row were stored and the next look the same,
+  trying one in sixteen anyway. A skipped chunk that repeats earlier data is
+  stored too, so the output can be larger than without it.
+
+With either set the output is ordinary LZMA2 but not the SDK's bytes.
+
+- Linux ARM64 uses the assembly binary-tree walk that macOS ARM64 already
+  used, in place of the portable one. The output is unchanged.
+- On Linux the decoder asks for huge pages for its dictionary, as the
+  encoder does for its tables. It is advice: a system without transparent
+  huge pages ignores it.
+
 ## 0.12.4 - 2026-12-16
 
 - 32-bit x86 uses the same BCJ conversion loops as x86-64.
