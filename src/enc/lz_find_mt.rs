@@ -5510,7 +5510,7 @@ mod tests {
             not(miri),
             any(
                 target_arch = "x86_64",
-                all(target_arch = "aarch64", target_os = "macos")
+                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))
             )
         ))]
         {
@@ -5518,9 +5518,15 @@ mod tests {
                 crate::enc::bt_kernel::get_matches_spec_n_2_reg_variant::<0>,
                 crate::enc::bt_kernel::get_matches_spec_n_2_reg_variant::<1>,
                 crate::enc::bt_kernel::get_matches_spec_n_2_reg_variant::<2>,
-                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    any(target_os = "macos", target_os = "linux")
+                ))]
                 crate::enc::bt_kernel::get_matches_spec_n_2_reg_variant::<3>,
-                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    any(target_os = "macos", target_os = "linux")
+                ))]
                 crate::enc::bt_kernel::get_matches_spec_n_2_reg_variant::<4>,
             ]
         }
@@ -5528,7 +5534,7 @@ mod tests {
             not(miri),
             any(
                 target_arch = "x86_64",
-                all(target_arch = "aarch64", target_os = "macos")
+                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))
             )
         )))]
         {

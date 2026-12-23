@@ -20,8 +20,9 @@ updates its entry in the same commit; a new surface lands with one.
   `the_register_walk_*` tests in `src/enc/lz_find_mt.rs`. Native and Miri;
   Miri exercises the portable walk and its entry-margin wrapper, including
   unaligned whole-node copies and repeated nodes at each output boundary.
-  Non-macOS ARM64 builds with `asm` select this portable walk; it is Rust
-  pointer code, covered by both native differential tests and Miri.
+  ARM64 builds with `asm` for a system other than macOS or Linux select
+  this portable walk; it is Rust pointer code, covered by both native
+  differential tests and Miri.
 - x86-64 assembly kernels: native-only. The fixed `asm` candidate selects
   `sdk_walk_faithful` in `src/enc/bt_kernel_x86_64_sdk.S`, the complete
   upstream expansion. The six
@@ -40,7 +41,7 @@ updates its entry in the same commit; a new surface lands with one.
   starts its own atom, which `-dead_strip` removes when nothing references
   it, so the fall-through code behind it vanishes from a release build.
   The Rosetta CI lane runs these walks in an x86-64 macOS release build.
-- macOS ARM64 `sdk_walk_arm64` in `src/enc/bt_kernel_aarch64_sdk.S`:
+- macOS and Linux ARM64 `sdk_walk_arm64` in `src/enc/bt_kernel_aarch64_sdk.S`:
   diagnostic-only complete SDK instruction flow. The six native
   `the_register_walk_*` tests explicitly run it through the same checked
   margin wrapper and compare output, tree mutations and error ordering.
@@ -51,7 +52,7 @@ updates its entry in the same commit; a new surface lands with one.
   upstream x86 negative-offset control flow, child-first mismatch path
   and long-copy loop to ARM64 with bounded word reads. The same six native
   tests cover its output, tree mutations, tails and refusal ordering.
-  macOS ARM64 builds with `asm` select the negative-offset port;
+  macOS and Linux ARM64 builds with `asm` select the negative-offset port;
   Miri excludes this assembly and cannot verify it.
 - Darwin anonymous output mappings in `src/enc/mapped_output.rs`:
   `mapped_output_is_zeroed_bounded_and_owned_across_threads` checks native

@@ -25,7 +25,7 @@
 //!   - x86-64: `sdk` (default, what ships) for the complete upstream walk in
 //!     `bt_kernel_x86_64_sdk.S`; `sdk-wide` for that flow with the bounded
 //!     match extension; `earlier` for the superseded `bt_kernel_x86_64.S`.
-//!   - macOS ARM64: `sdk-arm64-negative` (default, what ships) for the
+//!   - macOS and Linux ARM64: `sdk-arm64-negative` (default, what ships) for the
 //!     negative-offset port; `sdk-arm64` for the complete upstream
 //!     instruction flow; `sdk-arm64-wide` for that flow with the bounded word
 //!     scan; `portable` for the Rust pointer walk.
@@ -109,7 +109,7 @@ pub(crate) fn tree_kernel_reg() -> bool {
 #[cfg(all(
     any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_os = "macos")
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))
     ),
     not(miri)
 ))]
@@ -123,7 +123,7 @@ pub(crate) fn bt_variant() -> u8 {
 #[cfg(all(
     any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_os = "macos")
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))
     ),
     not(miri)
 ))]
@@ -190,7 +190,7 @@ fn cached(slot: &AtomicU8, var: &str, parse: fn(&str) -> u8) -> u8 {
     test,
     any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_os = "macos")
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))
     ),
     not(miri)
 ))]

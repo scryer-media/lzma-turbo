@@ -23,6 +23,9 @@ off by default, and the default output is unchanged.
 
 With either set the output is ordinary LZMA2 but not the SDK's bytes.
 
+- Linux ARM64 uses the assembly binary-tree walk that macOS ARM64 already
+  used, in place of the portable one. The output is unchanged.
+
 ## 0.12.4 - 2026-12-16
 
 - 32-bit x86 uses the same BCJ conversion loops as x86-64.
