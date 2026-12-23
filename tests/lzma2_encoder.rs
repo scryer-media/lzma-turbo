@@ -85,6 +85,39 @@ fn lzma2_round_trips_through_the_decoder() {
 /// A minimum chunk saving changes which chunks are stored and nothing else:
 /// the stream still decodes to the input, at any threshold, on one thread
 /// and on several, and a threshold nothing can meet stores every chunk.
+/// An encoder given the chunk settings after it was built writes what one
+/// built with them writes, and stops when they are taken away again.
+#[test]
+fn lzma2_chunk_settings_follow_set_props() {
+    let base = LzmaEncProps::new().with_level(1);
+    for (name, src) in corpus() {
+        for props in [
+            base.with_min_chunk_saving(1000),
+            base.with_min_chunk_saving(10).with_flat_chunk_skip(true),
+        ] {
+            let plain = Lzma2Encoder::new(&base)
+                .expect("encoder")
+                .encode_to_vec(&src)
+                .expect("encode");
+            let fresh = Lzma2Encoder::new(&props)
+                .expect("encoder")
+                .encode_to_vec(&src)
+                .expect("encode");
+            let mut reused = Lzma2Encoder::new(&base).expect("encoder");
+            reused.set_props(&props).expect("set_props");
+            assert!(
+                reused.encode_to_vec(&src).expect("encode") == fresh,
+                "{name}: on"
+            );
+            reused.set_props(&base).expect("set_props");
+            assert!(
+                reused.encode_to_vec(&src).expect("encode") == plain,
+                "{name}: off"
+            );
+        }
+    }
+}
+
 #[test]
 fn lzma2_with_a_minimum_chunk_saving_round_trips() {
     let decode = |encoded: &[u8], prop: u8| {

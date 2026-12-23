@@ -197,6 +197,8 @@ impl Lzma2EncInt {
         self.enc.set_props(props)?;
         self.props_byte = self.enc.write_properties()[0];
         self.dict_size = self.enc.dict_size;
+        self.min_chunk_saving = props.min_chunk_saving;
+        self.flat_chunk_skip = props.flat_chunk_skip;
         Ok(())
     }
 
