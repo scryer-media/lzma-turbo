@@ -2338,7 +2338,6 @@ impl Lzma2AdaptiveDecoder {
         if out.capacity() < unpacked {
             out = Vec::new();
             out.try_reserve_exact(unpacked).map_err(|_| Error::Alloc)?;
-            crate::huge_pages::advise_vec(&out);
             stat!(
                 self.stats.out_allocations += 1;
                 self.stats.out_allocated_bytes += out.capacity() as u64;

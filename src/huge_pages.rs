@@ -1,7 +1,6 @@
 //! Huge-page advice for the encoder's large buffers, and for the decoder's
-//! dictionary and the buffers its threaded runs are decoded into. The decoder
-//! reads back through all of either at match distances a 4 KiB page table
-//! does not cover.
+//! dictionary, which the decoder reads back through at match distances a
+//! 4 KiB page table does not cover.
 //!
 //! C: what `BigAlloc` in `C/Alloc.c` does on Linux for an allocation of more
 //! than 1 MiB - `madvise(MADV_HUGEPAGE)` - which the SDK's encoder asks for

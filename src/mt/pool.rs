@@ -396,7 +396,6 @@ fn decode_run(
     {
         let more = want - out.len();
         out.try_reserve_exact(more).map_err(|_| Error::Alloc)?;
-        crate::huge_pages::advise_vec(out);
         out.resize(want, 0u8);
     }
     dec.set_block_buf(core::mem::take(&mut job.out), want)?;

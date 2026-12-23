@@ -51,6 +51,10 @@ compared with.
 - **Checksumming as the consumer drains.** 16% of an eight-thread decode,
   because it runs in the ring's serialised section. Checksums are taken on the
   workers instead. `CHANGELOG.md:1440`.
+- **Huge-page advice for the buffers threaded runs are decoded into.** No
+  change in wall or processor time at 4, 8 or 16 threads with 4 MiB runs, on
+  Graviton4 or Sapphire Rapids, though the pages were huge. The same advice
+  on the single-threaded dictionary is kept: 4% at 64 MiB, 1% at 32 MiB.
 - **Allocating the ring with calloc semantics.** 2.336 s before and after at
   eight threads; reverted, because it added an `unsafe` block for nothing.
   `docs/perf-log.md:439`.

@@ -83,7 +83,6 @@ fn grow_block_buf(
     let more = need - v.len();
     v.try_reserve_exact(more)
         .map_err(|_| MtError::Lzma(Error::Alloc))?;
-    crate::huge_pages::advise_vec(&v);
     v.resize(need, 0u8);
     Ok(DicBuf::Owned(v))
 }
