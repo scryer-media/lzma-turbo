@@ -186,7 +186,7 @@ impl LzmaDec {
     }
 
     fn alloc(prop: LzmaProps, dic_buf_size: usize) -> Result<Self, Error> {
-        let dic = DicBuf::Owned(crate::buffer::zeroed_vec(dic_buf_size)?);
+        let dic = DicBuf::Owned(crate::buffer::zeroed_dic(dic_buf_size)?);
         Self::with_dic(prop, dic)
     }
 

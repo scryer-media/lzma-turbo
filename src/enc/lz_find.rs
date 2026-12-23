@@ -95,7 +95,7 @@ pub(crate) fn zeroed_vec<T: Zeroable>(len: usize) -> Result<Vec<T>, Error> {
     let v = crate::buffer::zeroed_vec(len)?;
     // Before any page of it is touched, so the faults that fill it come in
     // huge pages.
-    crate::enc::huge_pages::advise_vec(&v);
+    crate::huge_pages::advise_vec(&v);
     Ok(v)
 }
 
@@ -223,9 +223,9 @@ impl<T: Zeroable> MatchBuffer<T> {
         let want = huge_pages_for(data_limit);
         if want != self.advised {
             if want {
-                crate::enc::huge_pages::advise_slice(self);
+                crate::huge_pages::advise_slice(self);
             } else {
-                crate::enc::huge_pages::unadvise_slice(self);
+                crate::huge_pages::unadvise_slice(self);
             }
             self.advised = want;
         }

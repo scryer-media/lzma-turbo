@@ -33,6 +33,15 @@ pub(crate) fn zeroed_vec<T: Zeroable>(len: usize) -> Result<Vec<T>, Error> {
     Ok(unsafe { Vec::from_raw_parts(ptr, len, len) })
 }
 
+/// A zeroed dictionary, advised for huge pages where the system has them
+/// ([`crate::huge_pages`]). It is advised before a byte of it is written, so
+/// the pages the decoder touches are faulted in huge.
+pub(crate) fn zeroed_dic(len: usize) -> Result<Vec<u8>, Error> {
+    let dic = zeroed_vec(len)?;
+    crate::huge_pages::advise_vec(&dic);
+    Ok(dic)
+}
+
 /// The decoder's dictionary: its own zeroed allocation, or memory a caller
 /// lent it through [`crate::window::WindowAllocator`].
 ///

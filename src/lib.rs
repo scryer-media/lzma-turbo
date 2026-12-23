@@ -49,6 +49,7 @@ mod enc;
 mod error;
 #[cfg(feature = "filters")]
 pub mod filters;
+mod huge_pages;
 #[cfg(feature = "kernel-ab")]
 mod kernel_ab;
 mod lzma;

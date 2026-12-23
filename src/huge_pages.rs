@@ -1,4 +1,7 @@
-//! Huge-page advice for the encoder's large buffers.
+//! Huge-page advice for the encoder's large buffers, and for the decoder's
+//! dictionary and the buffers its threaded runs are decoded into. The decoder
+//! reads back through all of either at match distances a 4 KiB page table
+//! does not cover.
 //!
 //! C: what `BigAlloc` in `C/Alloc.c` does on Linux for an allocation of more
 //! than 1 MiB - `madvise(MADV_HUGEPAGE)` - which the SDK's encoder asks for
@@ -50,6 +53,7 @@ pub(crate) fn advise_vec<T>(v: &alloc::vec::Vec<T>) {
 
 /// Advise only the logical region of an owner with alignment padding. A
 /// trailing huge page must not make unused padding resident with the table.
+#[cfg(any(feature = "enc", test))]
 pub(crate) fn advise_slice<T>(slice: &[T]) {
     let _ = advise_with(
         slice.as_ptr().addr(),
@@ -62,11 +66,13 @@ pub(crate) fn advise_slice<T>(slice: &[T]) {
 /// advised, so that a smaller stream reusing it faults in base pages.
 /// Pages already resident keep their backing. C has no counterpart:
 /// `BigAlloc` never keeps a buffer from one stream for the next.
+#[cfg(any(feature = "enc", test))]
 pub(crate) fn unadvise_slice<T>(slice: &[T]) {
     let _ = unadvise_slice_result(slice);
 }
 
 /// [`unadvise_slice`], with what `madvise` returned.
+#[cfg(any(feature = "enc", test))]
 fn unadvise_slice_result<T>(slice: &[T]) -> Option<i32> {
     advise_with(
         slice.as_ptr().addr(),
@@ -97,6 +103,7 @@ fn madvise_hugepage(start: usize, length: usize) -> i32 {
     unsafe { madvise(start as *mut core::ffi::c_void, length, MADV_HUGEPAGE) }
 }
 
+#[cfg(any(feature = "enc", test))]
 #[cfg(all(target_os = "linux", feature = "std", not(miri)))]
 fn madvise_nohugepage(start: usize, length: usize) -> i32 {
     // asm-generic/mman-common.h.
@@ -124,6 +131,7 @@ fn madvise_hugepage(_start: usize, _length: usize) -> i32 {
 }
 
 /// Nor anything to withdraw.
+#[cfg(any(feature = "enc", test))]
 #[cfg(not(all(target_os = "linux", feature = "std", not(miri))))]
 fn madvise_nohugepage(_start: usize, _length: usize) -> i32 {
     0

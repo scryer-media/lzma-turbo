@@ -25,6 +25,9 @@ With either set the output is ordinary LZMA2 but not the SDK's bytes.
 
 - Linux ARM64 uses the assembly binary-tree walk that macOS ARM64 already
   used, in place of the portable one. The output is unchanged.
+- On Linux the decoder asks for huge pages for its dictionary and for the
+  buffers threaded runs are decoded into, as the encoder does for its
+  tables. It is advice: a system without transparent huge pages ignores it.
 
 ## 0.12.4 - 2026-12-16
 

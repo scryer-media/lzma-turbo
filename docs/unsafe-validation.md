@@ -176,7 +176,9 @@ updates its entry in the same commit; a new surface lands with one.
   checked-parser differential test exercises the single-threaded,
   inline and threaded variants natively and under Miri. `MT` is selected
   at block entry and the finder variant cannot change within the block.
-- `madvise_hugepage` and `madvise_nohugepage`:
+- `madvise_hugepage` and `madvise_nohugepage` in `src/huge_pages.rs`,
+  which the encoder's tables and the decoder's dictionary and threaded
+  run buffers are advised through:
   `the_advice_covers_only_whole_huge_pages_inside_the_buffer` checks the
   range, and `the_kernel_takes_the_advice_and_the_bytes_are_unchanged` and
   `the_kernel_withdraws_the_advice_and_the_bytes_are_unchanged` check the
