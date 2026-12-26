@@ -8,6 +8,11 @@ marker fix for chunked input reported in
 Vector generation verifies both the CLI and liblzma versions and ignores
 per-user XZ options so local settings cannot change the committed fixtures.
 
+## 0.12.6 - 2026-12-26
+
+Use crc-turbo 2 for CRC-32 and CRC-64/XZ, including its vector path for long
+inputs on WebAssembly with SIMD128. The `crc` feature remains optional.
+
 ## 0.12.5 - 2026-12-23
 
 Two opt-in LZMA2 encoder settings for input that barely compresses. Both are
