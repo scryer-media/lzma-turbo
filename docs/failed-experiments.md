@@ -161,6 +161,11 @@ cohort +9-12% at T2-T8, now the shipping `sdk` walk in its shared-cursor form,
   of 2 MiB, one thread, default level settings with the dictionary capped by
   input size, Chromium 151 on M5 Max, nine and eleven alternating pairs
   respectively. Both used crc-turbo 2 and matched the original output bytes.
+- **Wasm SIMD128 x86 BCJ search.** Comparing 16 bytes at a time after
+  setting bit zero gave no reliable full XZ decode win on x86-64 machine
+  code. The baseline took 25.4 ms, the candidate 25.3 ms and it won only
+  three of eleven alternating pairs in Chromium 151 on M5 Max. Repeated
+  text improved 2.4%, but that is not the filter's target workload.
 - **A BCJ ARM64 scan.** +1.2-2.3%, below the 2% gate, on a filter that is 4%
   of the lane. Removed. `docs/simd-kernels-report.md:189`.
 - **SIMD `normalize3`.** It already auto-vectorises.

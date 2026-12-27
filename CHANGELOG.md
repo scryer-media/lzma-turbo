@@ -13,6 +13,13 @@ per-user XZ options so local settings cannot change the committed fixtures.
 Use crc-turbo 2 for CRC-32 and CRC-64/XZ, including its vector path for long
 inputs on WebAssembly with SIMD128. The `crc` feature remains optional.
 
+On WebAssembly with SIMD128, long LZMA matches at distances 1–15 repeat
+the previous pattern in 16-byte groups. The Delta decoder also uses those
+groups for short distances, adding each lane's prefix sum to its history.
+In Chromium 151 on M5 Max, whole XZ decodes took 3.30 to 1.60 ms for a
+4 MiB mix of short repeats and 48.3 to 45.9 ms for a 4 MiB binary filtered
+at distance three. Each comparison used 15 alternating pairs.
+
 ## 0.12.5 - 2026-12-23
 
 Two opt-in LZMA2 encoder settings for input that barely compresses. Both are
