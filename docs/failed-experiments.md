@@ -166,6 +166,46 @@ cohort +9-12% at T2-T8, now the shipping `sdk` walk in its shared-cursor form,
   code. The baseline took 25.4 ms, the candidate 25.3 ms and it won only
   three of eleven alternating pairs in Chromium 151 on M5 Max. Repeated
   text improved 2.4%, but that is not the filter's target workload.
+- **Wasm SIMD128 inline long-match batches.** Inlining the four-record
+  binary-tree path raised the median for 2 MiB of gzip data from 95.0 to
+  101.4 ms at level 6, over 11 alternating pairs. Moving the batch to a
+  separate function brought the comparison to 93.4 vs 93.5 ms over 13
+  pairs, while keeping the wins on repeated data. Chromium 151 on M5 Max.
+- **Wasm SIMD128 binary-tree variants.** Reusing the hash-chain SIMD
+  loop to produce tree head distances slowed a repeated 64 KiB block
+  from 68.5 to 70.3 ms and left JavaScript at 140.2 ms. A 16-byte
+  scan with two 64-bit lane checks lost on sparse binary (63.8 to
+  65.2 ms) and saved less on repeated data than the bounded eight-byte
+  scan. Seven alternating pairs each. In 13 pairs, vector stores that
+  read distance-one links back from each preceding batch cost 9.0 to
+  9.5 ms on a constant byte. Reading the same links from the original
+  node won 13/13 pairs in a separate run (6.0 to 5.4 ms). Full 2 MiB
+  level 6 LZMA2 encodes against `ca8fd40`, Chromium 151 on M5 Max.
+- **Wasm SIMD128 Delta and BCJ alternatives.** Loading each Delta
+  vector directly from the preceding period took 0.82 to 0.95 ms at
+  distance 17 and 0.67 to 0.90 ms at distance 24 on 2 MiB of patterned
+  bytes. Carrying two registers avoids those dependent loads.
+  Four-wide ARM32 BCJ conversion was flat on 960,304 bytes of ELF code
+  (10.3 to 10.2 ms, 5/9), as was Thumb candidate search on 661,536
+  bytes (9.7 to 9.7 ms, 5/9). Complete XZ decodes against `ca8fd40`,
+  nine alternating pairs, Chromium 151 on M5 Max.
+- **Wasm SIMD128 dictionary copies for periods 16–31.** Two 16-byte
+  stores per period improved period 23 by 12.24% but slowed mixed
+  periods 32–47 by 2.50% in all 29 alternating pairs against the
+  Delta-only change. A separate attempt to repeat whole multiples of
+  shorter periods in one vector slowed period nine by 12.5% in all
+  11 pairs. Complete 2 MiB XZ decodes, Chromium 151 on M5 Max.
+- **Wasm SIMD128 non-overlapping dictionary copies.** A vector copy at
+  distances of at least 16 with an overlapping final store to avoid a
+  scalar tail cost 11.8 to 12.1 ms per 32 full XZ decodes of 16-byte
+  repeats, and 11.1 to 11.2 ms on 23-byte repeats. Repeated JavaScript
+  was flat. Chromium, 13 interleaved pairs on 2 MiB.
+- **Wasm SIMD128 BCJ2 main stream.** Four variants of an E8/E9 and 0F 8x
+  scan gave no consistent full BCJ2 + LZMA2 extraction gain. With an
+  overlapping previous-byte vector after eight scalar bytes, a 367,104-byte
+  PE and a 444,688-byte ELF tied at 5.3 and 6.2 ms. Dense branches went
+  from 12.8 to 12.9 ms. Level 1 creation was within 1% on both binaries.
+  Chromium 151 on M5 Max, 17 alternating pairs with sevenz-turbo d102318.
 - **A BCJ ARM64 scan.** +1.2-2.3%, below the 2% gate, on a filter that is 4%
   of the lane. Removed. `docs/simd-kernels-report.md:189`.
 - **SIMD `normalize3`.** It already auto-vectorises.

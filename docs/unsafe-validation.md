@@ -14,6 +14,25 @@ updates its entry in the same commit; a new surface lands with one.
 
 ## Inventory
 
+- In the Wasm SIMD128 tree walk, `tree_match_run` reads two unaligned
+  words only while both fit in the published window. The reported length
+  is capped at the match limit even when a word straddles it.
+  `the_tree_scan_clamps_words_at_each_match_and_window_boundary` checks
+  the word loads and tails natively and in Wasmtime. Its `the_` prefix
+  also selects it for the `unchecked-kernel-miri` CI job. In
+  `repeat_matches`, two vector stores fill eight checked links for
+  distance one and three fill twelve checked output words for each full
+  batch. Wasmtime runs
+  `long_match_batches_preserve_tree_links_and_output_limits` against the
+  indexed walk, including partial batches, overlaps and output limits.
+  Miri does not execute the Wasm vector stores.
+- Wasm SIMD128 `arm64_simd` processes four complete ARM64 instructions
+  per 16-byte chunk. Both unaligned accesses stay within the chunk.
+  The Wasmtime test
+  `arm64_groups_match_scalar_on_every_opcode_and_page_boundary` compares
+  both directions with the scalar loop for every high 12-bit pattern at
+  page boundaries and PC wrap, including unaligned input and tails.
+  These Wasm instructions run outside Miri.
 - Wasm SIMD128 short-distance copies in `lzma_dec_decode_real` use the
   previous 16 bytes only after the dictionary cursor and pre-match stream
   position both reach 16. Each store consumes 16 of the remaining output

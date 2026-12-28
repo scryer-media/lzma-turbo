@@ -1778,6 +1778,63 @@ impl MatchFinder {
         let (crc, mask) = (&self.crc, self.hash_mask);
         let win = &self.buf_base[cur..cur + n + 3 + usize::from(five)];
         let (heads, table) = (&mut self.heads[..n], &mut self.hash[fix..]);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let (heads, win) = {
+            use core::arch::wasm32::*;
+            // Four adjacent hashes share their input. Keep the table
+            // values for the next four starts, and pick each fourth byte
+            // from the two consecutive vectors.
+            let four = |s: &[u8]| {
+                u32x4(
+                    crc[s[0] as usize],
+                    crc[s[1] as usize],
+                    crc[s[2] as usize],
+                    crc[s[3] as usize],
+                )
+            };
+            let mut k = 0;
+            if n >= 8 {
+                let mut prev = four(win);
+                while k + 8 <= win.len() {
+                    let b = &win[k..k + 8];
+                    let next = four(&b[4..]);
+                    let ui = u64x2(u64::from_le_bytes(b.try_into().unwrap()), 0);
+                    // Bytes 1 and 2 of each window form the low half of
+                    // its lane. Byte 8 is zero for the upper half.
+                    let mids =
+                        u8x16_shuffle::<1, 2, 8, 8, 2, 3, 8, 8, 3, 4, 8, 8, 4, 5, 8, 8>(ui, ui);
+                    let mut keys = v128_xor(
+                        v128_xor(prev, mids),
+                        u32x4_shl(
+                            i32x4_shuffle::<3, 4, 5, 6>(prev, next),
+                            K_LZ_HASH_CRC_SHIFT_1,
+                        ),
+                    );
+                    if five {
+                        keys = v128_xor(keys, u32x4_shl(next, K_LZ_HASH_CRC_SHIFT_2));
+                    }
+                    let keys = v128_and(keys, u32x4_splat(mask));
+                    let dst = &mut heads[k..k + 4];
+                    // Preserve the scalar order when two keys collide.
+                    for (j, key) in [
+                        u32x4_extract_lane::<0>(keys),
+                        u32x4_extract_lane::<1>(keys),
+                        u32x4_extract_lane::<2>(keys),
+                        u32x4_extract_lane::<3>(keys),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        dst[j] = table[key as usize];
+                        table[key as usize] = pos;
+                        pos = pos.wrapping_add(1);
+                    }
+                    prev = next;
+                    k += 4;
+                }
+            }
+            (&mut heads[k..], &win[k..])
+        };
         for (i, head) in heads.iter_mut().enumerate() {
             let b = &win[i..];
             // C: `HASH4_CALC` / `HASH5_CALC`, the big-hash value only.
