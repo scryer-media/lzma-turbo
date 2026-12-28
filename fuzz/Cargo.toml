@@ -89,6 +89,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "encode_history"
+path = "fuzz_targets/encode_history.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 debug = 1
 

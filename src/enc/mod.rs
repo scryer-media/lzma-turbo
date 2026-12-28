@@ -18,9 +18,11 @@
 pub(crate) mod bt_kernel;
 mod consts;
 mod finder;
+mod history;
 mod lz_find;
 #[cfg(feature = "std")]
 mod lz_find_mt;
+pub use history::encode_lzma2_with_history;
 mod lzma2_enc;
 mod lzma_enc;
 #[cfg(all(feature = "std", target_os = "macos", not(miri)))]

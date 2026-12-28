@@ -8,6 +8,12 @@ marker fix for chunked input reported in
 Vector generation verifies both the CLI and liblzma versions and ignores
 per-user XZ options so local settings cannot change the committed fixtures.
 
+## 0.12.7 - Unreleased
+
+Add opt-in `encode_lzma2_with_history` for streams with long repeated regions.
+Parallel workers share a 4 MiB lookback and pass the coding state in input order.
+The standard encoders retain their SDK-compatible output.
+
 ## 0.12.6 - 2026-12-26
 
 Use crc-turbo 2 for CRC-32 and CRC-64/XZ, including its vector path for long
