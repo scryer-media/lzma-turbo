@@ -14,6 +14,14 @@ updates its entry in the same commit; a new surface lands with one.
 
 ## Inventory
 
+- Wasm SIMD128 short-distance copies in `lzma_dec_decode_real` use the
+  previous 16 bytes only after the dictionary cursor and pre-match stream
+  position both reach 16. Each store consumes 16 of the remaining output
+  bytes and leaves a scalar tail. The Wasmtime run of
+  `short_match_periods_cross_dictionary_and_output_boundaries` checks
+  periods 1 through 17 at dictionary wraps and short caller output limits.
+  The native run checks the portable path. The Wasm instructions are
+  exercised on Wasmtime and in Chromium, outside Miri.
 - Tree/table pointer access and the portable register walk:
   `the_unchecked_walk_is_the_checked_walk_on_any_tables`,
   `the_walk_refuses_what_it_cannot_vouch_for`, and the six

@@ -2377,6 +2377,25 @@ mod tests {
     }
 
     #[test]
+    fn short_match_periods_cross_dictionary_and_output_boundaries() {
+        let props = LzmaEncProps::new().with_dict_size(4096).with_num_threads(1);
+        for distance in 1..=17 {
+            let src: Vec<u8> = (0..(8192 + distance))
+                .map(|i| (i % distance) as u8)
+                .collect();
+            let (prop, packed) = encode_lzma2(&src, &props).unwrap();
+            for chunk in [31, 32, 33, 47, 48, 49, 273, 4096] {
+                let mut reader = crate::Lzma2Reader::new(packed.as_slice(), prop).unwrap();
+                let mut actual = vec![0; src.len()];
+                for part in actual.chunks_mut(chunk) {
+                    std::io::Read::read_exact(&mut reader, part).unwrap();
+                }
+                assert_eq!(actual, src, "distance {distance}, chunk {chunk}");
+            }
+        }
+    }
+
+    #[test]
     fn a_vec_of_zeros_becomes_one_lzma_chunk_and_an_end_marker() {
         let (_prop, out) = encode_lzma2(&[0u8; 4096], &LzmaEncProps::new()).unwrap();
         assert_eq!(out[0] & CONTROL_LZMA, CONTROL_LZMA, "an LZMA chunk");

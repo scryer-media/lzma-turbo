@@ -598,6 +598,29 @@ pub(crate) unsafe fn lzma_dec_decode_real(
                         if cur_len <= dic_buf_size - pos {
                             let mut dest = dic.add(dic_pos);
                             let src = (pos as isize) - (dic_pos as isize);
+                            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                            if cur_len >= 32
+                                && rep0 < 16
+                                && dic_pos >= 16
+                                && processed_pos.wrapping_sub(cur_len as u32) >= 16
+                            {
+                                use core::arch::wasm32::*;
+                                // SAFETY: dic_pos leaves 16 contiguous bytes before dest.
+                                // Subtracting the length just charged to processed_pos
+                                // checks those bytes have been written since the last
+                                // reset. The swizzle only selects the last rep0 bytes.
+                                // Each full store fits in cur_len, capped by limit above.
+                                let mut previous = v128_load(dest.sub(16).cast());
+                                let mask = crate::wasm::repeat_mask(rep0 as usize);
+                                // Leave at least one byte for the ordinary tail.
+                                while cur_len > 16 {
+                                    previous = u8x16_swizzle(previous, mask);
+                                    v128_store(dest.cast(), previous);
+                                    dest = dest.add(16);
+                                    cur_len -= 16;
+                                    dic_pos += 16;
+                                }
+                            }
                             let lim = dest.add(cur_len);
                             dic_pos += cur_len;
                             loop {

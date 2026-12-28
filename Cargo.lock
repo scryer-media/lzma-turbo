@@ -373,13 +373,9 @@ checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "crc-turbo"
-version = "1.13.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d123053a59431af3d9961f14b3227b11a9ea45f352beea66a030910e9a0432f"
-dependencies = [
- "digest 0.10.7",
- "spin",
-]
+checksum = "8740aed1f6ea9f1f844b5a7e5fa0f3bb0fe1409a6bf43efa7598533a7724ecef"
 
 [[package]]
 name = "crc32fast"
@@ -1046,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "lzma-turbo"
-version = "0.12.5"
+version = "0.12.6"
 dependencies = [
  "aws-lc-rs",
  "crc-turbo",
@@ -1453,12 +1449,6 @@ dependencies = [
  "libc",
  "windows-sys",
 ]
-
-[[package]]
-name = "spin"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 
 [[package]]
 name = "stable_deref_trait"

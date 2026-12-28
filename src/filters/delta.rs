@@ -42,6 +42,52 @@ impl Delta {
         self.distance
     }
 
+    /// Prefix sums for the independent residue classes in each 16-byte
+    /// block. A shift by the distance doubles the span covered by a lane.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    fn decode_short_simd(&mut self, data: &mut [u8]) {
+        use core::arch::wasm32::*;
+
+        fn load(block: &[u8; 16]) -> v128 {
+            let lo = u64::from_le_bytes(block[..8].try_into().unwrap());
+            let hi = u64::from_le_bytes(block[8..].try_into().unwrap());
+            u64x2(lo, hi)
+        }
+
+        let d = self.distance;
+        let lanes = u8x16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        // A negative index wraps above 15, which swizzle fills with zero.
+        let shift = |n| u8x16_sub(lanes, u8x16_splat(n));
+        let step = d as u8;
+        let carry = crate::wasm::repeat_mask(d);
+        let mut initial = [0; 16];
+        initial[16 - d..].copy_from_slice(&self.state[..d]);
+        let mut previous = load(&initial);
+        let (blocks, tail) = data.as_chunks_mut::<16>();
+        for block in blocks {
+            let mut sums = load(block);
+            sums = u8x16_add(sums, u8x16_swizzle(sums, shift(step)));
+            if d < 8 {
+                sums = u8x16_add(sums, u8x16_swizzle(sums, shift(step * 2)));
+            }
+            if d < 4 {
+                sums = u8x16_add(sums, u8x16_swizzle(sums, shift(step * 4)));
+            }
+            if d == 1 {
+                sums = u8x16_add(sums, u8x16_swizzle(sums, shift(8)));
+            }
+            // Repeat the previous block's last d bytes in stream order.
+            previous = u8x16_add(sums, u8x16_swizzle(previous, carry));
+            block[..8].copy_from_slice(&u64x2_extract_lane::<0>(previous).to_le_bytes());
+            block[8..].copy_from_slice(&u64x2_extract_lane::<1>(previous).to_le_bytes());
+        }
+        let n = tail.len();
+        for i in data.len() - n..data.len() {
+            data[i] = data[i].wrapping_add(data[i - d]);
+        }
+        self.state[..d].copy_from_slice(&data[data.len() - d..]);
+    }
+
     /// Decodes `data` in place. Every byte is consumed: the delta filter has
     /// no lookahead and no alignment, so it never leaves a tail.
     pub fn decode(&mut self, data: &mut [u8]) {
@@ -51,6 +97,12 @@ impl Delta {
             return;
         }
         let delta = self.distance;
+
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if delta < 16 && size >= 256 {
+            self.decode_short_simd(data);
+            return;
+        }
 
         if delta == 1 {
             // Delta_Decode's recurrence needs only the preceding decoded
@@ -211,7 +263,7 @@ mod tests {
     #[test]
     fn decodes_what_the_spec_encoder_produced() {
         let data: Vec<u8> = (0u32..5000).map(|i| (i * 37 + 11) as u8).collect();
-        for distance in [1usize, 2, 3, 4, 16, 255, 256] {
+        for distance in (1usize..=16).chain([255, 256]) {
             let encoded = spec_encode(distance, &data);
             // In one call.
             let mut buf = encoded.clone();
@@ -221,7 +273,7 @@ mod tests {
             assert_eq!(buf, data, "distance {distance}");
 
             // And split every which way, which is what exercises the state.
-            for chunk in [1usize, 5, 256, 257, 1000] {
+            for chunk in (255usize..=272).chain([1, 5, 1000]) {
                 let mut d = Delta::new((distance - 1) as u8).expect("props");
                 let mut out = Vec::new();
                 for part in encoded.chunks(chunk) {
