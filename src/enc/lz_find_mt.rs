@@ -782,6 +782,33 @@ pub(super) fn get_matches_spec_n_2(
                             {
                                 break;
                             }
+                            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                            if (diff == 1 || diff >= 4) && cyclic_buffer_pos + 1 >= delta {
+                                // A record may start below limit and end up to two
+                                // words beyond it, just like the scalar loop.
+                                let count = (hsize - hi).min((limit - di).div_ceil(3));
+                                let n = repeat_matches(
+                                    &heads[hi..hi + count],
+                                    &win[len_limit - diff..],
+                                    &mut son[(cyclic_buffer_pos as usize + 1 - diff) * 2..],
+                                    &mut d[di..],
+                                    delta,
+                                    (len_limit - cur) as u32,
+                                );
+                                di += 3 * n;
+                                cur += n;
+                                len_limit += n;
+                                cyclic_buffer_pos += n as u32;
+                                pos = pos.wrapping_add(n as u32);
+                                hi += n;
+                                if hi == hsize
+                                    || heads[hi] != delta
+                                    || win[len_limit - diff] != win[len_limit]
+                                    || di >= limit
+                                {
+                                    break;
+                                }
+                            }
                             loop {
                                 d[di] = 2;
                                 d[di + 1] = (len_limit - cur) as u32;
@@ -884,6 +911,46 @@ pub(super) fn get_matches_spec_n_2(
         }
     }
     Some((di, pos))
+}
+
+/// Batch four consecutive full-length matches when the head distances and
+/// the next four bytes agree. The caller bounds heads by the output limit
+/// and leaves wrapping or partially overlapping tree copies to the scalar walk.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+fn repeat_matches(
+    heads: &[u32],
+    win: &[u8],
+    son: &mut [u32],
+    out: &mut [u32],
+    delta: u32,
+    len: u32,
+) -> usize {
+    use core::arch::wasm32::*;
+    let diff = delta as usize;
+    let dist = delta - 1;
+    let mut n = 0;
+    for h in heads.chunks_exact(4) {
+        let v = u32x4(h[0], h[1], h[2], h[3]);
+        if v128_any_true(v128_xor(v, u32x4_splat(delta)))
+            || win[n..n + 4] != win[diff + n..diff + n + 4]
+        {
+            break;
+        }
+        let source = 2 * n;
+        let dest = source + 2 * diff;
+        if diff == 1 {
+            // Every position inherits the same two links from its predecessor.
+            let (a, b) = (son[source], son[source + 1]);
+            son[dest..dest + 8].copy_from_slice(&[a, b, a, b, a, b, a, b]);
+        } else {
+            son.copy_within(source..source + 8, dest);
+        }
+        out[3 * n..3 * n + 12]
+            .copy_from_slice(&[2, len, dist, 2, len, dist, 2, len, dist, 2, len, dist]);
+        n += 4;
+    }
+    n
 }
 
 // The bt thread uses the register-shaped kernel with `asm`: SDK assembly on
@@ -5417,6 +5484,41 @@ mod tests {
             assert_eq!(records, next_pos.wrapping_sub(c.pos) as usize);
         }
         (got, son, d)
+    }
+
+    #[test]
+    fn long_match_batches_preserve_tree_links_and_output_limits() {
+        for delta in [1, 2, 3, 4, 7, 16] {
+            for stop in 1..=24 {
+                for limit in [10, 11, 12, 13, 14, 15, 16, 32, 72] {
+                    let mut c = Case {
+                        win: vec![37; 103],
+                        len_limit_0: 79,
+                        pos: 65,
+                        cur: 64,
+                        son: (0..128).collect(),
+                        cut: 8,
+                        d_len: 128,
+                        di: 0,
+                        max_len_0: 3,
+                        heads: vec![delta; 24],
+                        hi: 0,
+                        limit,
+                        hsize: 24,
+                        cbp: 32,
+                        cyclic: 64,
+                    };
+                    if stop < c.hsize {
+                        c.win[c.len_limit_0 + stop] = 38;
+                    }
+                    assert_eq!(
+                        walk(&c, get_matches_spec_n_2),
+                        walk(&c, get_matches_spec_n_2_checked),
+                        "delta {delta}, stop {stop}, limit {limit}"
+                    );
+                }
+            }
+        }
     }
 
     /// Generated tables the differential test below walks. Under Miri, which

@@ -505,8 +505,69 @@ fn branch_byte_scalar(hay: &[u8]) -> Option<usize> {
 // The RISC converters. C: Bra.c.
 // ---------------------------------------------------------------------------
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn arm64_simd(data: &mut [u8], pc: u32, encoding: bool) {
+    use core::arch::wasm32::*;
+    // Word addresses may carry past bit 29 when the PC wraps. BL uses
+    // only 26 bits and ADRP takes bits 10..27, so that carry drops out.
+    let mut addr = u32x4_add(u32x4_splat(pc >> 2), u32x4(0, 1, 2, 3));
+    for group in data.chunks_exact_mut(16) {
+        // SAFETY: the chunk contains four complete instructions.
+        let v = unsafe { v128_load(group.as_ptr().cast()) };
+        // BL encodes the branch displacement as a signed 26-bit word count.
+        let bl = u32x4_eq(
+            v128_and(v, u32x4_splat(0xfc00_0000)),
+            u32x4_splat(0x9400_0000),
+        );
+        let rel = if encoding {
+            u32x4_add(v, addr)
+        } else {
+            u32x4_sub(v, addr)
+        };
+        let out = v128_bitselect(rel, v, v128_and(bl, u32x4_splat(0x03ff_ffff)));
+        // Check the original opcode, but test the ADRP range after biasing
+        // bits 20..23. Carry from the bias must not change the opcode.
+        let page = u32x4_add(v, u32x4_splat(1 << 20));
+        let tagged = v128_or(
+            v128_and(v, u32x4_splat(0x9f00_0000)),
+            v128_and(page, u32x4_splat(0x00e0_0000)),
+        );
+        let adrp = u32x4_eq(tagged, u32x4_splat(0x9000_0000));
+        // Move immlo next to immhi. The low 21 bits of the sum are
+        // sign-extended before writing back the split immediate.
+        let z = v128_bitselect(v, u32x4_shr(v, 26), u32x4_splat(!31));
+        let c = v128_and(u32x4_shr(addr, 7), u32x4_splat(!7));
+        let z = if encoding {
+            u32x4_add(z, c)
+        } else {
+            u32x4_sub(z, c)
+        };
+        let bits = v128_bitselect(
+            u32x4_shl(z, 26),
+            i32x4_shr(u32x4_shl(z, 11), 11),
+            u32x4_splat(0x6000_0000),
+        );
+        let out = v128_bitselect(bits, out, v128_and(adrp, u32x4_splat(0x60ff_ffe0)));
+        // SAFETY: the whole chunk is writable.
+        unsafe { v128_store(group.as_mut_ptr().cast(), out) }
+        addr = u32x4_add(addr, u32x4_splat(4));
+    }
+}
+
 /// C: `z7_BranchConv_ARM64_Dec` / `_Enc`.
 fn arm64_conv(data: &mut [u8], pc: u32, encoding: bool) -> usize {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let (data, pc, prefix) = {
+        let prefix = data.len() & !15;
+        arm64_simd(&mut data[..prefix], pc, encoding);
+        (&mut data[prefix..], pc.wrapping_add(prefix as u32), prefix)
+    };
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    let prefix = 0;
+    prefix + arm64_scalar(data, pc, encoding)
+}
+
+fn arm64_scalar(data: &mut [u8], pc: u32, encoding: bool) -> usize {
     const FLAG: u32 = 1 << (24 - 4);
     const MASK: u32 = (1 << 24) - (FLAG << 1);
     let lim = data.len() & !3;
@@ -996,6 +1057,29 @@ pub fn riscv_encode(data: &mut [u8], pc: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[test]
+    fn arm64_groups_match_scalar_on_every_opcode_and_page_boundary() {
+        // The top 12 bits cover the opcodes and signed ADRP range test.
+        // Offset the buffer to exercise unaligned loads and partial tails.
+        for top in 0u32..4096 {
+            let mut input = [0xa5u8; 33];
+            for (i, word) in input[1..].chunks_exact_mut(4).enumerate() {
+                let low = if i & 1 == 0 { 0 } else { 0x000f_ffff };
+                word.copy_from_slice(&((top << 20) | low).to_le_bytes());
+            }
+            for pc in [0, 0xff8, 0x8123_4000, 0xffff_fff4] {
+                for encoding in [false, true] {
+                    let (mut a, mut b) = (input, input);
+                    let end = 33 - (top as usize & 15);
+                    let got = arm64_conv(&mut a[1..end], pc, encoding);
+                    let want = arm64_scalar(&mut b[1..end], pc, encoding);
+                    assert_eq!((got, a), (want, b), "{top:x} {pc:x} {encoding}");
+                }
+            }
+        }
+    }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]

@@ -20,6 +20,17 @@ In Chromium 151 on M5 Max, whole XZ decodes took 3.30 to 1.60 ms for a
 4 MiB mix of short repeats and 48.3 to 45.9 ms for a 4 MiB binary filtered
 at distance three. Each comparison used 15 alternating pairs.
 
+The WebAssembly SIMD128 encoder computes four hash-chain keys together
+and batches four consecutive full-length matches in the binary tree.
+Against 0.12.5 in Chromium 151 on M5 Max, 2 MiB LZMA2 encodes of repeated
+JavaScript at level 3 took 6.7 ms instead of 7.7 ms. Mixed short repeats
+at level 6 took 11.1 ms instead of 13.1 ms. Each used nine alternating
+pairs. Level 6 JavaScript took 133.2 ms instead of 131.9 ms.
+
+The ARM64 BCJ filter converts four instructions at a time on WebAssembly
+with SIMD128, including BL and ADRP. The scalar tail handles the remaining
+whole instructions and leaves incomplete instructions untouched.
+
 ## 0.12.5 - 2026-12-23
 
 Two opt-in LZMA2 encoder settings for input that barely compresses. Both are
