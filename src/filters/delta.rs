@@ -42,8 +42,7 @@ impl Delta {
         self.distance
     }
 
-    /// Prefix sums for the independent residue classes in each 16-byte
-    /// block. A shift by the distance doubles the span covered by a lane.
+    /// Keep up to 31 bytes of delta history in one or two vectors.
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     fn decode_short_simd(&mut self, data: &mut [u8]) {
         use core::arch::wasm32::*;
@@ -54,32 +53,60 @@ impl Delta {
             u64x2(lo, hi)
         }
 
+        fn store(block: &mut [u8; 16], value: v128) {
+            block[..8].copy_from_slice(&u64x2_extract_lane::<0>(value).to_le_bytes());
+            block[8..].copy_from_slice(&u64x2_extract_lane::<1>(value).to_le_bytes());
+        }
+
         let d = self.distance;
         let lanes = u8x16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
         // A negative index wraps above 15, which swizzle fills with zero.
         let shift = |n| u8x16_sub(lanes, u8x16_splat(n));
         let step = d as u8;
-        let carry = crate::wasm::repeat_mask(d);
-        let mut initial = [0; 16];
-        initial[16 - d..].copy_from_slice(&self.state[..d]);
-        let mut previous = load(&initial);
         let (blocks, tail) = data.as_chunks_mut::<16>();
-        for block in blocks {
-            let mut sums = load(block);
-            sums = u8x16_add(sums, u8x16_swizzle(sums, shift(step)));
-            if d < 8 {
-                sums = u8x16_add(sums, u8x16_swizzle(sums, shift(step * 2)));
+        if d == 16 {
+            let mut previous = load(self.state[..16].try_into().unwrap());
+            for block in blocks {
+                previous = u8x16_add(previous, load(block));
+                store(block, previous);
             }
-            if d < 4 {
-                sums = u8x16_add(sums, u8x16_swizzle(sums, shift(step * 4)));
+        } else if d > 16 {
+            // For d = 16 + k, the first k lanes need the end of the
+            // older block. The other lanes need the start of the newer
+            // block. Each swizzle zeroes the lanes supplied by the other.
+            let mut initial = [0; 16];
+            initial[32 - d..].copy_from_slice(&self.state[..d - 16]);
+            let mut older = load(&initial);
+            let mut previous = load(self.state[d - 16..d].try_into().unwrap());
+            let left = u8x16_add(lanes, u8x16_splat(32 - step));
+            let right = shift(step - 16);
+            for block in blocks {
+                let next = u8x16_add(load(block), u8x16_swizzle(older, left));
+                older = previous;
+                previous = u8x16_add(next, u8x16_swizzle(previous, right));
+                store(block, previous);
             }
-            if d == 1 {
-                sums = u8x16_add(sums, u8x16_swizzle(sums, shift(8)));
+        } else {
+            let carry = crate::wasm::repeat_mask(d);
+            let mut initial = [0; 16];
+            initial[16 - d..].copy_from_slice(&self.state[..d]);
+            let mut previous = load(&initial);
+            for block in blocks {
+                let mut sums = load(block);
+                sums = u8x16_add(sums, u8x16_swizzle(sums, shift(step)));
+                if d < 8 {
+                    sums = u8x16_add(sums, u8x16_swizzle(sums, shift(step * 2)));
+                }
+                if d < 4 {
+                    sums = u8x16_add(sums, u8x16_swizzle(sums, shift(step * 4)));
+                }
+                if d == 1 {
+                    sums = u8x16_add(sums, u8x16_swizzle(sums, shift(8)));
+                }
+                // Repeat the previous block's last d bytes in stream order.
+                previous = u8x16_add(sums, u8x16_swizzle(previous, carry));
+                store(block, previous);
             }
-            // Repeat the previous block's last d bytes in stream order.
-            previous = u8x16_add(sums, u8x16_swizzle(previous, carry));
-            block[..8].copy_from_slice(&u64x2_extract_lane::<0>(previous).to_le_bytes());
-            block[8..].copy_from_slice(&u64x2_extract_lane::<1>(previous).to_le_bytes());
         }
         let n = tail.len();
         for i in data.len() - n..data.len() {
@@ -99,7 +126,7 @@ impl Delta {
         let delta = self.distance;
 
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if delta < 16 && size >= 256 {
+        if delta < 32 && size >= 256 {
             self.decode_short_simd(data);
             return;
         }
@@ -262,8 +289,10 @@ mod tests {
 
     #[test]
     fn decodes_what_the_spec_encoder_produced() {
-        let data: Vec<u8> = (0u32..5000).map(|i| (i * 37 + 11) as u8).collect();
-        for distance in (1usize..=16).chain([255, 256]) {
+        let data: Vec<u8> = (0u32..5000)
+            .map(|i| (i * 37 + (i >> 3) * (i % 23) + 11) as u8)
+            .collect();
+        for distance in (1usize..=32).chain([255, 256]) {
             let encoded = spec_encode(distance, &data);
             // In one call.
             let mut buf = encoded.clone();

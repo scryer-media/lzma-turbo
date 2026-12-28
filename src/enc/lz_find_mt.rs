@@ -747,11 +747,16 @@ pub(super) fn get_matches_spec_n_2(
                 // <= win.len()` (the counters, assert D).
                 let mut b = unsafe { at(win, len) };
                 if a == b {
-                    // The same scan `GetMatchesSpec1` runs, in `LzFindOpt.c`'s
-                    // absolute window indices, from the byte after the one
-                    // just tested.
                     let from = len;
-                    len = match_run(win, diff, from + 1, len_limit);
+                    len = if cfg!(all(
+                        target_arch = "wasm32",
+                        target_feature = "simd128",
+                        not(feature = "kernel-ab")
+                    )) {
+                        tree_match_run(win, diff, from + 1, len_limit)
+                    } else {
+                        match_run(win, diff, from + 1, len_limit)
+                    };
                     // The scan answers within `from + 1 ..= len_limit`. The
                     // byte reads further down rest on that, so it is tested
                     // here and not taken on trust from another module.
@@ -913,6 +918,33 @@ pub(super) fn get_matches_spec_n_2(
     Some((di, pos))
 }
 
+/// A short run often ends inside the first word. Let that word straddle
+/// the match limit inside the published window and clamp the result. This
+/// avoids cutting two slices and handling a byte tail at every tree node.
+#[inline(always)]
+fn tree_match_run(win: &[u8], diff: usize, mut i: usize, limit: usize) -> usize {
+    assert!(diff <= i && i <= limit && limit <= win.len());
+    while i + 8 <= win.len() {
+        // SAFETY: the loop condition leaves eight bytes at i. The assertion
+        // proves i - diff is in the same slice, and i only increases.
+        let x = unsafe {
+            let p = win.as_ptr().add(i);
+            p.cast::<u64>().read_unaligned() ^ p.sub(diff).cast::<u64>().read_unaligned()
+        };
+        if x != 0 {
+            return (i + (x.to_le().trailing_zeros() as usize >> 3)).min(limit);
+        }
+        i += 8;
+        if i >= limit {
+            return limit;
+        }
+    }
+    while i < limit && win[i] == win[i - diff] {
+        i += 1;
+    }
+    i
+}
+
 /// Batch four consecutive full-length matches when the head distances and
 /// the next four bytes agree. The caller bounds heads by the output limit
 /// and leaves wrapping or partially overlapping tree copies to the scalar walk.
@@ -941,13 +973,23 @@ fn repeat_matches(
         let dest = source + 2 * diff;
         if diff == 1 {
             // Every position inherits the same two links from its predecessor.
-            let (a, b) = (son[source], son[source + 1]);
-            son[dest..dest + 8].copy_from_slice(&[a, b, a, b, a, b, a, b]);
+            let links = u32x4(son[0], son[1], son[0], son[1]);
+            let p = son[dest..dest + 8].as_mut_ptr().cast::<v128>();
+            // SAFETY: two unaligned vectors cover exactly the eight checked links.
+            unsafe {
+                v128_store(p, links);
+                v128_store(p.add(1), links);
+            }
         } else {
             son.copy_within(source..source + 8, dest);
         }
-        out[3 * n..3 * n + 12]
-            .copy_from_slice(&[2, len, dist, 2, len, dist, 2, len, dist, 2, len, dist]);
+        let p = out[3 * n..3 * n + 12].as_mut_ptr().cast::<v128>();
+        // SAFETY: three unaligned vectors fill the four checked three-word records.
+        unsafe {
+            v128_store(p, u32x4(2, len, dist, 2));
+            v128_store(p.add(1), u32x4(len, dist, 2, len));
+            v128_store(p.add(2), u32x4(dist, 2, len, dist));
+        }
         n += 4;
     }
     n
@@ -5484,6 +5526,26 @@ mod tests {
             assert_eq!(records, next_pos.wrapping_sub(c.pos) as usize);
         }
         (got, son, d)
+    }
+
+    #[test]
+    fn the_tree_scan_clamps_words_at_each_match_and_window_boundary() {
+        for diff in [1, 3, 8, 17] {
+            let start = diff + 1;
+            for stop in 0..=24 {
+                let mut win = [37; 48];
+                win[start + stop] = 38;
+                for n in 0..=17 {
+                    let limit = start + n;
+                    for end in [limit, limit + 7] {
+                        assert_eq!(
+                            super::tree_match_run(&win[..end], diff, start, limit),
+                            start + stop.min(n)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
