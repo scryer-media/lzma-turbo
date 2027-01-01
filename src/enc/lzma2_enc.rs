@@ -25,12 +25,14 @@ use crate::enc::lz_find_mt;
 use crate::enc::lzma_enc::LzmaEnc;
 use crate::enc::props::LzmaEncProps;
 #[cfg(feature = "std")]
-use crate::enc::stream::NoStream;
+use crate::enc::stream::{AtInput, AtStream, NoStream};
 use crate::enc::stream::{
     CappedInStream, LimitedSeqInStream, SeqInStream, SeqOutStream, SliceStream,
 };
 use crate::error::Error;
 
+#[cfg(feature = "std")]
+use crate::buffer::{DARWIN_MEDIUM_MAX, release_large, shrink_result};
 #[cfg(feature = "std")]
 use crate::enc::mt_coder::{BLOCKS_MAX, MtCoder, MtCoderCallback, MtInput, THREADS_MAX};
 #[cfg(feature = "std")]
@@ -393,6 +395,38 @@ impl Lzma2EncInt {
         Ok(())
     }
 
+    /// One whole block read by position, through the finder's window.
+    ///
+    /// The block's length is what [`Self::encode_mt1_mem`] would announce, so
+    /// the bytes are the ones it writes, but the window holds the dictionary
+    /// and some look-ahead rather than the block.
+    #[cfg(feature = "std")]
+    fn encode_mt1_at<O: Mt1Output + ?Sized>(
+        &mut self,
+        src: &mut AtStream<'_>,
+        out: &mut O,
+        finished: bool,
+    ) -> Result<(), Error> {
+        let len = src.left;
+        self.init_block();
+        self.enc.set_data_size(len);
+        self.enc.set_data_limit(len);
+        self.enc.prepare(UNPACK_SIZE_MAX)?;
+        match self.enc.mt_handle() {
+            Some(sh) => {
+                lz_find_mt::with_threads(&sh, src, || O::subblocks(self, &mut NoStream, out))?;
+            }
+            None => O::subblocks(self, src, out)?,
+        }
+        if self.src_pos != len {
+            return Err(Error::InternalFailure);
+        }
+        if finished {
+            out.write_eof()?;
+        }
+        Ok(())
+    }
+
     /// C: `Lzma2Enc_EncodeMt1`'s `inData` path, which is what the `MtCoder`
     /// callback drives: `src` is already at most one block, so the C's loop
     /// over blocks runs once. With a [`MemoryOutput`] it is the C's `outBuf`
@@ -677,6 +711,36 @@ pub struct Lzma2Encoder {
     /// it was built, as `coder_reconfigured` is for the first.
     #[cfg(feature = "std")]
     block_coders_reconfigured: bool,
+    /// The source's own error behind the [`Error::Read`] that
+    /// [`Lzma2Encoder::encode_at`] last failed with. `AssertUnwindSafe` keeps
+    /// the encoder's auto traits: it is only held and handed back.
+    #[cfg(feature = "std")]
+    read_err: core::panic::AssertUnwindSafe<Option<std::io::Error>>,
+}
+
+/// Where a block thread's input is, for the memory it costs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(feature = "std"), allow(dead_code))] // Streams only.
+enum BlockInput {
+    /// Read from a stream into a buffer of the thread's own.
+    Copied,
+    /// A piece of the caller's slice.
+    Slice,
+    /// Read by position through the finder's window.
+    #[cfg(feature = "std")]
+    At,
+}
+
+/// A source behind a reference, as one that can be made a trait object
+/// whatever `S` is.
+#[cfg(feature = "std")]
+struct ByRef<'s, S: ?Sized>(&'s S);
+
+#[cfg(feature = "std")]
+impl<S: crate::mt::ReadAt + ?Sized> crate::mt::ReadAt for ByRef<'_, S> {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        self.0.read_at(buf, offset)
+    }
 }
 
 impl Lzma2Encoder {
@@ -712,6 +776,8 @@ impl Lzma2Encoder {
             block_coder_props: *props,
             #[cfg(feature = "std")]
             block_coders_reconfigured: false,
+            #[cfg(feature = "std")]
+            read_err: core::panic::AssertUnwindSafe(None),
         })
     }
 
@@ -992,20 +1058,29 @@ impl Lzma2Encoder {
     /// and is reduced against this figure less that copy.
     #[must_use]
     pub fn mem_usage_per_thread(&mut self) -> u64 {
-        self.block_thread_mem(true)
+        self.block_thread_mem(BlockInput::Copied)
     }
 
-    /// [`Lzma2Encoder::mem_usage_per_thread`], with the block's input copy
-    /// counted only when `copies_input`: `MtCoder` makes one for a stream
-    /// and none for a slice.
-    fn block_thread_mem(&mut self, copies_input: bool) -> u64 {
+    /// [`Lzma2Encoder::mem_usage_per_thread`] for
+    /// [`Lzma2Encoder::encode_at`], whose block threads hold no copy of their
+    /// block, only the match finder's window on it.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn mem_usage_per_thread_at(&mut self) -> u64 {
+        self.block_thread_mem(BlockInput::At)
+    }
+
+    /// What one block thread is estimated to need when its blocks come from
+    /// `input`: `MtCoder` makes a copy of each for a stream, and none for a
+    /// slice or a positional source.
+    fn block_thread_mem(&mut self, input: BlockInput) -> u64 {
         let block = match self.block_size() {
             BLOCK_SIZE_SOLID => u64::from(self.dict_size()),
             other => other,
         };
         // C: `destBlockSize` in `Lzma2Enc_Encode2`, plus the block's own copy
         // of the input that `MtCoder` holds when it reads a stream.
-        let copy = if copies_input {
+        let copy = if input == BlockInput::Copied {
             usize::try_from(block)
                 .ok()
                 .and_then(|len| super::lz_find::MatchWindow::padded_len(len).ok())
@@ -1021,7 +1096,12 @@ impl Lzma2Encoder {
         let _ = self.sync_coder();
         // A block coder prepares with `mem_prepare_direct`, which only the
         // threaded and inline finders (and so only `std`) take up.
-        let direct = cfg!(feature = "std");
+        // One that reads by position goes through the window, and is counted
+        // with the one it would have for a block of any length.
+        #[cfg(feature = "std")]
+        let direct = input != BlockInput::At;
+        #[cfg(not(feature = "std"))]
+        let direct = false;
         self.coder.enc.mem_usage_for(direct).saturating_add(bufs)
     }
 
@@ -1033,19 +1113,19 @@ impl Lzma2Encoder {
     /// C: `numBlockThreads_Reduced`.
     #[must_use]
     pub fn threads_reduced(&mut self) -> usize {
-        self.threads_reduced_for(true)
+        self.threads_reduced_for(BlockInput::Copied)
     }
 
     /// [`Lzma2Encoder::threads_reduced`] against
-    /// [`Self::block_thread_mem`]`(copies_input)`.
-    fn threads_reduced_for(&mut self, copies_input: bool) -> usize {
+    /// [`Self::block_thread_mem`]`(input)`.
+    fn threads_reduced_for(&mut self, input: BlockInput) -> usize {
         if self.block_size() == BLOCK_SIZE_SOLID {
             // C: a solid block is one block, so it is one thread.
             return 1;
         }
         let mut t = self.split_threads().1;
         if self.mem_limit != u64::MAX {
-            let per = self.block_thread_mem(copies_input).max(1);
+            let per = self.block_thread_mem(input).max(1);
             let fits = usize::try_from(self.mem_limit / per).unwrap_or(usize::MAX);
             t = t.min(fits.max(1));
         }
@@ -1167,7 +1247,7 @@ impl Lzma2Encoder {
         self.sync_coder()?;
         #[cfg(feature = "std")]
         {
-            let threads = self.threads_reduced_for(false);
+            let threads = self.threads_reduced_for(BlockInput::Slice);
             if threads > 1 {
                 return self.encode_slice_mt(src, out, threads);
             }
@@ -1186,7 +1266,7 @@ impl Lzma2Encoder {
         #[cfg(feature = "std")]
         {
             self.sync_coder()?;
-            let threads = self.threads_reduced_for(false);
+            let threads = self.threads_reduced_for(BlockInput::Slice);
             if threads > 1 {
                 return self.encode_slice_mt_to_vec(src, threads);
             }
@@ -1354,6 +1434,84 @@ impl Lzma2Encoder {
         }
         let mut capped = CappedInStream::new(input, self.data_limit);
         self.run_mt(MtInput::Stream(Mutex::new(&mut capped)), out, threads)
+    }
+
+    /// Encode the `len` bytes at `offset` in `source` into one LZMA2 stream.
+    ///
+    /// The bytes are those [`Lzma2Encoder::encode_to_vec`] gives for the same
+    /// input, whatever the thread count; [`Lzma2Encoder::set_data_size`] and
+    /// [`Lzma2Encoder::set_data_limit`] are not needed and are ignored. Blocks
+    /// are compressed in parallel as [`Lzma2Encoder::encode_slice`] compresses
+    /// them and reach `out` in order.
+    ///
+    /// What differs from [`Lzma2Encoder::encode_mt`] is what a thread holds. A
+    /// stream can only be read in order, so there each thread first reads its
+    /// whole block into a buffer. Here it reads its block while compressing
+    /// it, through the match finder's window, whose length follows the
+    /// dictionary and not the block;
+    /// [`Lzma2Encoder::mem_usage_per_thread_at`] is the estimate, and the one
+    /// [`Lzma2Encoder::set_mem_limit`] is held against. A caller whose input
+    /// is already in memory as one slice should give
+    /// [`Lzma2Encoder::encode_slice`] that instead.
+    ///
+    /// `source` is read from several threads at once. Each byte of the range
+    /// is read once, and the bytes of one block in order, so a source may
+    /// account for what it hands out.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Param`] if `offset + len` overflows, [`Error::Truncated`] if
+    /// the source ends inside the range, [`Error::Read`] if it fails, with its
+    /// own error left for [`Lzma2Encoder::take_read_error`], whatever the
+    /// output stream returns, or [`Error::Alloc`].
+    #[cfg(feature = "std")]
+    pub fn encode_at<S: crate::mt::ReadAt + Sync + ?Sized>(
+        &mut self,
+        source: &S,
+        offset: u64,
+        len: u64,
+        out: &mut (dyn SeqOutStream + Send),
+    ) -> Result<(), Error> {
+        self.read_err.0 = None;
+        if offset.checked_add(len).is_none() {
+            return Err(Error::Param);
+        }
+        self.sync_coder()?;
+        let source = ByRef(source);
+        let from = AtInput::new(&source, offset, len);
+        // The length is known, so every thread count announces it.
+        let announced = core::mem::replace(&mut self.expected_data_size, len);
+        let res = self.encode_range(&from, out);
+        self.expected_data_size = announced;
+        match (res, from.into_stop()) {
+            (Err(Error::Read), Some((err, source))) => {
+                self.read_err.0 = source;
+                Err(err)
+            }
+            (res, _) => res,
+        }
+    }
+
+    /// [`Lzma2Encoder::encode_at`] once the coder and the data size are set.
+    #[cfg(feature = "std")]
+    fn encode_range(
+        &mut self,
+        from: &AtInput<'_>,
+        out: &mut (dyn SeqOutStream + Send),
+    ) -> Result<(), Error> {
+        let threads = self.threads_reduced_for(BlockInput::At);
+        if threads > 1 {
+            return self.run_mt(MtInput::At(from), out, threads);
+        }
+        self.encode_send_limited(&mut from.block(0, from.len), out, from.len)
+    }
+
+    /// The source's own error behind the [`Error::Read`] that
+    /// [`Lzma2Encoder::encode_at`] last failed with, once; `None` after any
+    /// other result, or when it has been taken.
+    #[cfg(feature = "std")]
+    pub fn take_read_error(&mut self) -> Option<std::io::Error> {
+        self.read_err.0.take()
     }
 
     /// C: the `p->props.numBlockThreads_Reduced > 1` arm of
@@ -1650,12 +1808,6 @@ impl OutputRetention {
     }
 }
 
-/// The largest allocation Darwin's malloc serves from its medium-size zone;
-/// anything bigger is a large allocation of its own, cached with its pages
-/// when freed. The block-output retention policy is drawn at this boundary.
-#[cfg(feature = "std")]
-const DARWIN_MEDIUM_MAX: usize = 8 << 20;
-
 #[cfg(feature = "std")]
 impl BlockOutput {
     fn encode(
@@ -1746,65 +1898,11 @@ impl BlockOutput {
             // held until Write returns. Other slots may still encode or wait
             // for order and are never reclaimed here. The relaxed count is a
             // reuse policy, not an admission or memory-safety bound.
-            let released = core::mem::take(&mut self.data);
-            #[cfg(all(target_os = "macos", not(miri)))]
-            reclaim_surplus_output(released);
-            #[cfg(not(all(target_os = "macos", not(miri))))]
-            drop(released);
+            release_large(core::mem::take(&mut self.data));
             retention.allocated.fetch_sub(1, Ordering::Relaxed);
         }
         self.written = 0;
         result
-    }
-}
-
-/// Discard only pages wholly owned by a surplus output allocation before
-/// returning it to an allocator that may retain large freed blocks. Consuming
-/// the Vec prevents later reads of pages whose contents may be discarded.
-#[cfg(all(feature = "std", target_os = "macos", not(miri)))]
-fn reclaim_surplus_output(mut data: Vec<u8>) {
-    // Darwin's large allocator can cache a freed block with its resident
-    // pages. A substantial shrink while still above its 8 MiB medium-size
-    // boundary instead releases the trailing mapping in place. Use the
-    // ordinary global allocator contract, not allocator-private entry points.
-    // Only this already-delivered, consumed buffer is truncated. Realloc
-    // refusal keeps its original allocation for the advice/free fallback.
-    const LARGE_REMAINDER: usize = DARWIN_MEDIUM_MAX + 1;
-    if data.len() >= LARGE_REMAINDER && data.capacity() / 2 >= LARGE_REMAINDER {
-        data.truncate(LARGE_REMAINDER);
-        data = shrink_result(data);
-    }
-    if data.capacity() < 1 << 20 {
-        return;
-    }
-    /// `MADV_FREE` in Darwin's `<sys/mman.h>`.
-    const MADV_FREE: core::ffi::c_int = 5;
-    unsafe extern "C" {
-        fn getpagesize() -> core::ffi::c_int;
-        fn madvise(
-            addr: *mut core::ffi::c_void,
-            len: usize,
-            advice: core::ffi::c_int,
-        ) -> core::ffi::c_int;
-    }
-    // SAFETY: getpagesize has no arguments or pointer preconditions.
-    let page = unsafe { getpagesize() };
-    if page <= 0 {
-        return;
-    }
-    let page = page as usize;
-    let offset = (page - data.as_ptr().addr() % page) % page;
-    let length = data.capacity().saturating_sub(offset) / page * page;
-    if length == 0 {
-        return;
-    }
-    // SAFETY: offset..offset+length consists only of complete pages inside
-    // this exclusively owned allocation. MADV_FREE retains the
-    // mapping but permits discarding its contents. This consumed byte Vec is
-    // only deallocated afterward; u8 has no destructor and no bytes are read.
-    // Refusal leaves ordinary allocator reclamation in place.
-    unsafe {
-        let _ = madvise(data.as_mut_ptr().add(offset).cast(), length, MADV_FREE);
     }
 }
 
@@ -1902,6 +2000,31 @@ impl MtCoderCallback for Lzma2MtCallback<'_> {
         })
     }
 
+    fn code_at(
+        &self,
+        coder_index: usize,
+        out_buf_index: usize,
+        src: &mut AtStream<'_>,
+        finished: bool,
+        ordered: bool,
+    ) -> Result<bool, Error> {
+        if ordered && self.direct_ordered {
+            let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+            self.with_coder(coder_index, |coder| {
+                coder.encode_mt1_at(src, &mut **out, finished)
+            })?;
+            return Ok(true);
+        }
+        let len = usize::try_from(src.left).map_err(|_| Error::Alloc)?;
+        let mut dest = self.out_bufs[out_buf_index]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        dest.encode(len, &self.output_retention, |out| {
+            self.with_coder(coder_index, |coder| coder.encode_mt1_at(src, out, finished))
+        })?;
+        Ok(false)
+    }
+
     /// C: `Lzma2Enc_MtCallback_Write`.
     fn write(&self, out_buf_index: usize) -> Result<(), Error> {
         let mut data = self.out_bufs[out_buf_index]
@@ -1940,35 +2063,6 @@ impl Lzma2MtCallback<'_> {
         };
         code(coder)
     }
-}
-
-/// Release unused output capacity when the allocator permits it. A completed
-/// stream remains usable if shrinking fails; do not invoke the allocation
-/// error handler for this optional reduction.
-#[cfg(feature = "std")]
-fn shrink_result(bytes: Vec<u8>) -> Vec<u8> {
-    let len = bytes.len();
-    if len == bytes.capacity() {
-        return bytes;
-    }
-    if len == 0 {
-        return Vec::new();
-    }
-    let layout = alloc::alloc::Layout::array::<u8>(bytes.capacity())
-        .expect("an existing byte vector has a valid allocation layout");
-    let mut bytes = core::mem::ManuallyDrop::new(bytes);
-    // SAFETY: the Vec owns a global-allocator allocation with this exact
-    // layout. The checks above establish 0 < len < capacity, so the new size
-    // is nonzero and fits isize. No other owner can access the allocation.
-    let ptr = unsafe { alloc::alloc::realloc(bytes.as_mut_ptr(), layout, len) };
-    if ptr.is_null() {
-        // A failed realloc leaves the original allocation and contents intact.
-        return core::mem::ManuallyDrop::into_inner(bytes);
-    }
-    // SAFETY: successful realloc transfers ownership to ptr, preserves the
-    // initialized len bytes, and supplies a u8 allocation of exactly len.
-    // ManuallyDrop prevents freeing the old, now invalid allocation.
-    unsafe { Vec::from_raw_parts(ptr, len, len) }
 }
 
 /// Encode `src` as a raw LZMA2 stream, returning it with its property byte.
@@ -2478,6 +2572,189 @@ mod tests {
         }
     }
 
+    /// A source that hands out a few bytes at a time, with interruptions, and
+    /// counts how often each byte was read.
+    #[cfg(feature = "std")]
+    struct Counted<'a> {
+        data: &'a [u8],
+        reads: Vec<std::sync::atomic::AtomicU8>,
+        calls: AtomicUsize,
+    }
+
+    #[cfg(feature = "std")]
+    impl crate::mt::ReadAt for Counted<'_> {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
+            if call % 5 == 3 {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let most = buf.len().min(1 + (call * 7919) % 40_000);
+            let n = self.data.read_at(&mut buf[..most], offset)?;
+            for count in &self.reads[offset as usize..][..n] {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(n)
+        }
+    }
+
+    /// Input read by position codes to the bytes the same input in memory
+    /// does, whatever the finder, the block size, the thread count, the way
+    /// the source splits its reads and the way the sink takes blocks; and
+    /// every byte of the range is read once.
+    #[test]
+    #[cfg(all(feature = "std", not(miri)))]
+    fn a_positional_source_codes_to_the_bytes_of_the_slice() {
+        let mut data = pseudo_random(90_000);
+        data.extend((0..250_000u32).map(|i| ((i / 7) ^ (i >> 9)) as u8));
+        data.extend(pseudo_random(60_000));
+        let base = LzmaEncProps::new().with_dict_size(1 << 16);
+        let kinds = [
+            base.with_level(1),
+            base.with_level(3),
+            base.with_level(3)
+                .with_min_chunk_saving(50)
+                .with_flat_chunk_skip(true),
+            base.with_level(5),
+            base.with_level(5).with_num_threads(2),
+            base.with_level(5)
+                .with_match_finder(crate::enc::MatchFinderKind::Bt3),
+        ];
+        let start = 1234usize;
+        for (kind, props) in kinds.iter().enumerate() {
+            for (block_size, len) in [
+                (BLOCK_SIZE_SOLID, 300_000usize),
+                (1 << 16, 300_000),
+                (1 << 17, 2 << 17),
+                (250_000, 390_000),
+                (1 << 16, 0),
+                (1 << 16, 1),
+            ] {
+                let src = &data[start..start + len];
+                let mut one = Lzma2Encoder::new(props).unwrap();
+                one.set_block_size(block_size);
+                let want = one.encode_to_vec(src).unwrap();
+                for threads in [1usize, 2, 5] {
+                    let what = format!("{kind}: block {block_size}, {len} bytes, {threads}");
+                    let mut enc = Lzma2Encoder::new(props).unwrap();
+                    enc.set_block_size(block_size);
+                    enc.set_threads(threads);
+                    let source = Counted {
+                        data: &data,
+                        reads: data.iter().map(|_| Default::default()).collect(),
+                        calls: AtomicUsize::new(0),
+                    };
+                    let mut got = Vec::new();
+                    enc.encode_at(&source, start as u64, len as u64, &mut got)
+                        .unwrap();
+                    assert_eq!(got, want, "{what}");
+                    for (i, count) in source.reads.iter().enumerate() {
+                        let in_range = (start..start + len).contains(&i);
+                        let count = count.load(Ordering::Relaxed);
+                        assert_eq!(count, u8::from(in_range), "{what}: byte {i}");
+                    }
+                    // The same coders again, for a sink given whole blocks,
+                    // and then from memory.
+                    let mut whole = VecOutput(Vec::new());
+                    enc.encode_at(&data[..], start as u64, len as u64, &mut whole)
+                        .unwrap();
+                    assert_eq!(whole.0, want, "{what}");
+                    assert_eq!(enc.encode_to_vec(src).unwrap(), want, "{what}");
+                }
+            }
+        }
+    }
+
+    /// A source that fails or ends early fails the encode with its own error,
+    /// on the calling thread or a block thread, and the encoder works after.
+    #[test]
+    #[cfg(all(feature = "std", not(miri)))]
+    fn a_positional_source_that_fails_is_reported() {
+        struct Failing<'a>(&'a [u8], u64);
+        impl crate::mt::ReadAt for Failing<'_> {
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+                if offset >= self.1 {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                let n = buf.len().min((self.1 - offset) as usize);
+                self.0.read_at(&mut buf[..n], offset)
+            }
+        }
+        let src = pseudo_random(300_000);
+        let len = src.len() as u64;
+        for (level, finder_threads) in [(1, 1), (5, 1), (5, 2)] {
+            let props = LzmaEncProps::new()
+                .with_level(level)
+                .with_dict_size(1 << 16)
+                .with_num_threads(finder_threads);
+            for threads in [1usize, 3] {
+                let mut enc = Lzma2Encoder::new(&props).unwrap();
+                enc.set_block_size(1 << 16);
+                enc.set_threads(threads);
+                let want = enc.encode_to_vec(&src).unwrap();
+                let mut out = Vec::new();
+                for good in [0, 200_000] {
+                    let res = enc.encode_at(&Failing(&src, good), 0, len, &mut out);
+                    assert_eq!(res, Err(Error::Read));
+                    let err = enc.take_read_error().expect("the source's error");
+                    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+                    assert!(enc.take_read_error().is_none());
+                }
+                let res = enc.encode_at(&src[..], 1, len, &mut out);
+                assert_eq!(res, Err(Error::Truncated));
+                assert!(enc.take_read_error().is_none());
+                let res = enc.encode_at(&src[..], u64::MAX, 1, &mut out);
+                assert_eq!(res, Err(Error::Param));
+                out.clear();
+                enc.encode_at(&src[..], 0, len, &mut out).unwrap();
+                assert_eq!(out, want);
+            }
+        }
+    }
+
+    /// A block thread reading by position holds a window shorter than its
+    /// block, and what every coder holds is inside the estimate the memory
+    /// limit is held against.
+    #[test]
+    #[cfg(all(feature = "std", not(miri)))]
+    fn a_positional_block_coder_holds_less_than_its_block() {
+        use crate::enc::finder::Finder;
+        let window = |coder: &Lzma2EncInt| match &coder.enc.mf {
+            Finder::St(mf) => mf.buf_base.allocated_words(),
+            Finder::Mt(mt) => mt.windows().0,
+        };
+        let src = vec![0u8; 12 << 20];
+        for (level, finder_threads) in [(3, 1), (5, 1), (5, 2)] {
+            let props = LzmaEncProps::new()
+                .with_level(level)
+                .with_dict_size(1 << 16)
+                .with_num_threads(finder_threads);
+            let mut enc = Lzma2Encoder::new(&props).unwrap();
+            enc.set_block_size(6 << 20);
+            enc.set_threads(8);
+            assert!(enc.mem_usage_per_thread_at() < enc.mem_usage_per_thread());
+            let per = enc.mem_usage_per_thread_at();
+            enc.set_data_size(src.len() as u64);
+            enc.set_mem_limit(per * 2);
+            assert_eq!(enc.threads_reduced_for(BlockInput::At), 2);
+
+            let mut out = Vec::new();
+            enc.encode_at(&src[..], 0, src.len() as u64, &mut out)
+                .unwrap();
+            let estimate = enc.coder.enc.mem_usage_for(false);
+            let mut coders = 1;
+            assert!(enc.coder.enc.allocated() <= estimate);
+            assert!(window(&enc.coder) < 6 << 20);
+            for slot in &mut enc.block_coders {
+                if let Some(coder) = slot.get_mut().unwrap() {
+                    coders += 1;
+                    assert!(coder.enc.allocated() <= estimate);
+                    assert!(window(coder) < 6 << 20);
+                }
+            }
+            assert!(coders <= 2);
+        }
+    }
+
     /// Told the real data size, the threaded stream path agrees with the
     /// single-threaded one byte for byte.
     #[test]
@@ -2513,10 +2790,10 @@ mod tests {
         let mut enc = Lzma2Encoder::new(&props).unwrap();
         enc.set_block_size(u64::MAX - 1);
         enc.set_threads(4);
-        assert_eq!(enc.block_thread_mem(false), u64::MAX);
+        assert_eq!(enc.block_thread_mem(BlockInput::Slice), u64::MAX);
         assert_eq!(enc.mem_usage_per_thread(), u64::MAX);
         enc.set_mem_limit(u64::MAX - 1);
-        assert_eq!(enc.threads_reduced_for(false), 1);
+        assert_eq!(enc.threads_reduced_for(BlockInput::Slice), 1);
     }
 
     /// An encoder whose match finder cannot be built costs all of memory,
@@ -2533,10 +2810,10 @@ mod tests {
         let per = enc.mem_usage_per_thread();
         if usize::BITS < 64 {
             assert_eq!(per, u64::MAX);
-            assert_eq!(enc.threads_reduced_for(false), 1);
+            assert_eq!(enc.threads_reduced_for(BlockInput::Slice), 1);
         } else {
             assert!(per < u64::MAX);
-            assert_eq!(enc.threads_reduced_for(false), 4);
+            assert_eq!(enc.threads_reduced_for(BlockInput::Slice), 4);
         }
         // A window whose kept bytes pass `u32::MAX` is past any target.
         enc.coder.enc.dict_size = u32::MAX - crate::enc::consts::K_NUM_OPTS as u32;
@@ -2629,7 +2906,11 @@ mod tests {
                     estimate + out + input as u64,
                     "{what}"
                 );
-                assert_eq!(enc.block_thread_mem(false), estimate + out, "{what}");
+                assert_eq!(
+                    enc.block_thread_mem(BlockInput::Slice),
+                    estimate + out,
+                    "{what}"
+                );
 
                 #[cfg(feature = "std")]
                 enc.coder
@@ -2690,12 +2971,16 @@ mod tests {
                 assert!(probe.coder.enc.mf.is_mt());
                 probe.coder.enc.allocated()
             };
-            let per_slice = enc.block_thread_mem(false);
+            let per_slice = enc.block_thread_mem(BlockInput::Slice);
             assert!(per_slice >= held + out, "{per_slice} for {held} + {out}");
             assert!(per_slice - (held + out) < 1 << 12, "{per_slice} for {held}");
 
             enc.set_mem_limit(per_slice * n as u64);
-            assert_eq!(enc.threads_reduced_for(false), n, "{n} slice coders");
+            assert_eq!(
+                enc.threads_reduced_for(BlockInput::Slice),
+                n,
+                "{n} slice coders"
+            );
             // The stream path also holds each block's copy, so the same
             // limit fits fewer of its coders.
             assert!(enc.threads_reduced() < n, "{n} stream coders");

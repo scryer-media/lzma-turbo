@@ -30,6 +30,12 @@ decoded on the calling thread against the memory limit from when it is first
 needed, so that runs decoded by workers have the whole limit until then. Off
 by default.
 
+`Lzma2Encoder::encode_at` encodes a range of a source that can be read at any
+offset. Each block thread reads its own block through the match finder's
+window while compressing it, where `encode_mt` first copies the whole block.
+The output is that of `encode_to_vec`. `mem_usage_per_thread_at` is the memory
+estimate for it, and `take_read_error` hands back the source's own error.
+
 ## 0.12.6 - 2026-12-26
 
 Use crc-turbo 2 for CRC-32 and CRC-64/XZ, including its vector path for long

@@ -162,6 +162,94 @@ impl<S: SeqInStream + ?Sized> SeqInStream for CappedInStream<'_, S> {
     }
 }
 
+/// A range of a source read by position, for block threads that read their
+/// own blocks ([`crate::enc::Lzma2Encoder::encode_at`]).
+///
+/// C: none; the C's `inStream` is sequential.
+#[cfg(feature = "std")]
+pub(crate) struct AtInput<'a> {
+    source: &'a (dyn crate::mt::ReadAt + Sync),
+    offset: u64,
+    pub(crate) len: u64,
+    /// Why the first failed read failed. A match finder reports any failure
+    /// of its input as [`Error::Read`], so what it was is kept here.
+    stop: std::sync::Mutex<Option<(Error, Option<std::io::Error>)>>,
+}
+
+#[cfg(feature = "std")]
+impl<'a> AtInput<'a> {
+    /// `offset + len` must not overflow.
+    pub(crate) fn new(source: &'a (dyn crate::mt::ReadAt + Sync), offset: u64, len: u64) -> Self {
+        AtInput {
+            source,
+            offset,
+            len,
+            stop: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The `len` bytes at `at` in the range, which must lie inside it.
+    pub(crate) fn block(&self, at: u64, len: u64) -> AtStream<'_> {
+        debug_assert!(at.checked_add(len).is_some_and(|end| end <= self.len));
+        AtStream {
+            from: self,
+            at: self.offset + at,
+            left: len,
+        }
+    }
+
+    /// Why a read failed, if one did.
+    pub(crate) fn into_stop(self) -> Option<(Error, Option<std::io::Error>)> {
+        self.stop.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn fail(&self, err: Error, source: Option<std::io::Error>) -> Error {
+        self.stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert((err, source));
+        err
+    }
+}
+
+/// One block of an [`AtInput`]. Each byte is read once, in order.
+#[cfg(feature = "std")]
+pub(crate) struct AtStream<'a> {
+    from: &'a AtInput<'a>,
+    at: u64,
+    pub(crate) left: u64,
+}
+
+#[cfg(feature = "std")]
+impl SeqInStream for AtStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        let want = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        if want == 0 {
+            return Ok(0);
+        }
+        loop {
+            match self.from.source.read_at(&mut buf[..want], self.at) {
+                // The range was given as `len` bytes long; an end inside it
+                // is not the end of the input.
+                Ok(0) => return Err(self.from.fail(Error::Truncated, None)),
+                Ok(n) if n <= want => {
+                    self.at += n as u64;
+                    self.left -= n as u64;
+                    return Ok(n);
+                }
+                Ok(_) => {
+                    let err = std::io::ErrorKind::InvalidData.into();
+                    return Err(self.from.fail(Error::Read, Some(err)));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(self.from.fail(Error::Read, Some(e))),
+            }
+        }
+    }
+}
+
 /// A stream that is never read.
 ///
 /// The threaded match finder takes the real input over for the length of a

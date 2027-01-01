@@ -15,7 +15,7 @@ use lzma_turbo::xz::{
     CheckType, FILTER_DELTA, FilterFlags, XzAdaptiveDecoder, XzOptions, XzParallelReader, XzReader,
 };
 use lzma_turbo::{
-    DrainStatus, LzmaEncProps, MatchFinderKind, encode_lzma2, encode_lzma2_mt, encode_lzma_alone,
+    DrainStatus, Lzma2Encoder, LzmaEncProps, MatchFinderKind, encode_lzma2, encode_lzma2_mt, encode_lzma_alone,
     encode_xz, encode_xz_mt, encode_xz_with_filters,
 };
 use lzma_turbo::{Lzma2Decoder, LzmaAloneHeader, LzmaReader};
@@ -90,6 +90,15 @@ fuzz_target!(|data: &[u8]| {
                 encode_lzma2_mt(src, &props, block_size, 1).expect("one thread encodes too");
             assert_eq!(mt_prop, one_prop, "the property byte depends on the threads");
             assert_eq!(mt_lzma2, one_lzma2, "the bytes depend on the threads");
+
+            // And read by position, from somewhere inside a larger source.
+            let mut enc = Lzma2Encoder::new(&props).expect("these settings just encoded");
+            enc.set_block_size(block_size);
+            enc.set_threads(threads);
+            let mut at = Vec::new();
+            enc.encode_at(data, 4, src.len() as u64, &mut at)
+                .expect("a source in memory encodes");
+            assert_eq!(at, mt_lzma2, "the bytes depend on how the input is read");
 
             let mut dec = Lzma2Decoder::new(mt_prop).expect("our own property byte");
             let mut out = Vec::new();
