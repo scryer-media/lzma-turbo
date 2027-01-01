@@ -47,7 +47,7 @@ pub(crate) fn zeroed_dic(len: usize) -> Result<Vec<u8>, Error> {
 /// when freed. The policies that release large buffers are drawn here.
 #[cfg(all(
     feature = "std",
-    any(feature = "enc", all(target_os = "macos", not(miri)))
+    any(feature = "enc", all(test, target_os = "macos", not(miri)))
 ))]
 pub(crate) const DARWIN_MEDIUM_MAX: usize = 8 << 20;
 
@@ -58,7 +58,7 @@ pub(crate) const DARWIN_MEDIUM_MAX: usize = 8 << 20;
 /// There, only pages wholly owned by the allocation are discarded before it is
 /// freed; consuming the Vec prevents later reads of them. Buffers of
 /// [`DARWIN_MEDIUM_MAX`] or less, and every buffer elsewhere, are just freed.
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", any(feature = "enc", test)))]
 pub(crate) fn release_large(data: Vec<u8>) {
     #[cfg(all(target_os = "macos", not(miri)))]
     discard_pages(data);
@@ -66,7 +66,12 @@ pub(crate) fn release_large(data: Vec<u8>) {
     drop(data);
 }
 
-#[cfg(all(feature = "std", target_os = "macos", not(miri)))]
+#[cfg(all(
+    feature = "std",
+    any(feature = "enc", test),
+    target_os = "macos",
+    not(miri)
+))]
 fn discard_pages(mut data: Vec<u8>) {
     if data.capacity() <= DARWIN_MEDIUM_MAX {
         return;
@@ -117,7 +122,7 @@ fn discard_pages(mut data: Vec<u8>) {
 /// error handler for this optional reduction.
 #[cfg(all(
     feature = "std",
-    any(feature = "enc", all(target_os = "macos", not(miri)))
+    any(feature = "enc", all(test, target_os = "macos", not(miri)))
 ))]
 pub(crate) fn shrink_result(bytes: Vec<u8>) -> Vec<u8> {
     let len = bytes.len();
