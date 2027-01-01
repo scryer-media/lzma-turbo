@@ -396,6 +396,24 @@ impl LzmaDecoder {
         })
     }
 
+    /// As [`LzmaDecoder::new`], on another decoder's buffers.
+    #[cfg(feature = "std")]
+    pub(crate) fn with_used_buffers(
+        props: LzmaProps,
+        dic: alloc::vec::Vec<u8>,
+        probs: alloc::vec::Vec<u16>,
+    ) -> Result<Self, Error> {
+        Ok(LzmaDecoder {
+            p: LzmaDec::with_used_buffers(props, dic, probs)?,
+        })
+    }
+
+    /// The buffers, for [`LzmaDecoder::with_used_buffers`].
+    #[cfg(feature = "std")]
+    pub(crate) fn into_buffers(self) -> (alloc::vec::Vec<u8>, alloc::vec::Vec<u16>) {
+        self.p.into_buffers()
+    }
+
     /// Same as [`LzmaDecoder::new`], but always runs the portable decode loop
     /// even where an assembly one is compiled in.
     ///

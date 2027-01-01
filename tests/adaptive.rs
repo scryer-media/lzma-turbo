@@ -9,8 +9,13 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use lzma_turbo::{DrainStatus, Error, Lzma2AdaptiveDecoder, Lzma2MtOptions};
+use lzma_turbo::{
+    DrainStatus, Error, Lzma2AdaptiveDecoder, Lzma2MtOptions, Lzma2RunScanner, ReadAt,
+};
 
 use common::{copy_run, join_runs, multi_run, pseudo_random};
 
@@ -1610,4 +1615,335 @@ fn a_whole_piece_a_little_larger_than_the_budget_is_still_taken() {
         peak <= LIMIT + SLACK,
         "peak {peak} over the {LIMIT} byte limit by more than {SLACK}",
     );
+}
+
+// Input read by position, rather than fed.
+
+/// Bytes read by position, which notes the longest read asked of it and
+/// fails any that reaches `fails_at`.
+struct Positional {
+    data: Vec<u8>,
+    longest: AtomicUsize,
+    fails_at: u64,
+}
+
+impl Positional {
+    fn new(data: Vec<u8>) -> Self {
+        Positional {
+            data,
+            longest: AtomicUsize::new(0),
+            fails_at: u64::MAX,
+        }
+    }
+}
+
+impl ReadAt for Positional {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.longest.fetch_max(buf.len(), Ordering::Relaxed);
+        if offset + buf.len() as u64 > self.fails_at {
+            return Err(io::Error::other("source marker"));
+        }
+        self.data.as_slice().read_at(buf, offset)
+    }
+}
+
+/// Drains `dec`, whose source is set, to its end or its error.
+fn drain_source(dec: &mut Lzma2AdaptiveDecoder) -> (Sink, Result<(), Error>) {
+    let mut sink = Sink::default();
+    loop {
+        match dec.drain(|off, b| sink.put(off, b)) {
+            Ok(DrainStatus::Finished) => return (sink, Ok(())),
+            Ok(DrainStatus::Progress) => {}
+            Ok(DrainStatus::NeedsMoreInput) => panic!("asked to be fed beside a source"),
+            Err(e) => return (sink, Err(e)),
+        }
+    }
+}
+
+fn run_source(
+    prop: u8,
+    packed: &[u8],
+    piece: usize,
+    threads: usize,
+    limit: u64,
+) -> (Sink, Result<(), Error>) {
+    let mut dec = Lzma2AdaptiveDecoder::new(prop, &opts(threads, limit)).expect("props");
+    let source = Arc::new(Positional::new(packed.to_vec()));
+    dec.set_source(source, 0, packed.len() as u64, piece)
+        .expect("source");
+    drain_source(&mut dec)
+}
+
+#[test]
+fn a_source_decodes_what_feeding_it_does() {
+    let names = ["text.p1.xz", "rand.p1.xz", "mixed.p1.xz", "zeros.p1.xz"];
+    let (prop, packed, plain) = multi_run(&names, 3);
+    for threads in [1usize, 2, 4] {
+        for piece in [17usize, 4096, 1 << 20] {
+            for limit in [1u64, 1 << 20, u64::MAX] {
+                let (sink, res) = run_source(prop, &packed, piece, threads, limit);
+                let at = format!("threads={threads} piece={piece} limit={limit}");
+                assert_eq!(res, Ok(()), "{at}");
+                assert!(sink.bytes() == plain, "{at}: other bytes");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_source_is_read_from_its_offset_by_either_bound_in_any_order() {
+    let (prop, packed, plain) = multi_run(&["text.p1.xz", "mixed.p1.xz"], 4);
+    let mut data = vec![0xA5; 777];
+    data.extend_from_slice(&packed);
+    data.extend_from_slice(&[0xA5; 99]);
+    let source = Arc::new(Positional::new(data));
+    for len in [packed.len() as u64, u64::MAX] {
+        for ordered in [true, false] {
+            let mut dec = Lzma2AdaptiveDecoder::new(prop, &opts(3, u64::MAX)).expect("props");
+            dec.set_ordered(ordered);
+            dec.set_source(source.clone(), 777, len, 1000)
+                .expect("source");
+            let (sink, res) = drain_source(&mut dec);
+            assert_eq!(res, Ok(()));
+            assert_eq!(sink.bytes(), plain);
+            assert_eq!(dec.held_bytes() + dec.parked_bytes(), 0);
+        }
+    }
+    assert!(source.longest.load(Ordering::Relaxed) <= 1000);
+}
+
+#[test]
+fn an_empty_stream_from_a_source_finishes() {
+    for threads in [1usize, 4] {
+        let (sink, res) = run_source(0, &[0], 64, threads, u64::MAX);
+        assert_eq!(res, Ok(()));
+        assert!(sink.blocks.is_empty());
+    }
+}
+
+/// A thread holds its run's output and one piece, not the run's input, and a
+/// limit that leaves room for no more than that still decodes on a worker.
+#[test]
+fn a_run_read_from_a_source_is_never_held_packed() {
+    const RUN: u64 = 3 << 20;
+    const PIECE: u64 = 64 << 10;
+    let runs: Vec<_> = (1..=6)
+        .map(|seed| copy_run(&pseudo_random(RUN as usize, seed)))
+        .collect();
+    let (packed, plain) = join_runs(&runs);
+    for (threads, limit, most) in [
+        // The pieces past one a thread are the bound's own slack.
+        (2u64, u64::MAX, 2 * (RUN + PIECE) + 4 * PIECE),
+        (2, RUN + PIECE, RUN + PIECE),
+    ] {
+        let mut dec = Lzma2AdaptiveDecoder::new(40, &opts(threads as usize, limit)).expect("props");
+        let source = Arc::new(Positional::new(packed.clone()));
+        dec.set_source(source, 0, u64::MAX, PIECE as usize)
+            .expect("source");
+        let (sink, res) = drain_source(&mut dec);
+        assert_eq!(res, Ok(()));
+        assert!(sink.bytes() == plain);
+        let ledger = dec.ledger();
+        assert!(ledger.peak_held_bytes <= most, "limit {limit}: {ledger:?}");
+        assert_eq!(dec.chase_decoded_bytes(), 0, "limit {limit}: {ledger:?}");
+    }
+}
+
+/// Charged, the dictionary is not there until a run needs it, and is inside
+/// the limit with everything else from then on, wherever that run is.
+#[test]
+fn a_charged_dictionary_is_inside_the_limit_once_it_is_needed() {
+    const MIB: usize = 1 << 20;
+    const PIECE: u64 = 64 << 10;
+    // A dictionary of 2 MiB, and room beside it for two runs of 1 MiB.
+    const PROP: u8 = 18;
+    const DICT: u64 = 2 << 20;
+    const LIMIT: u64 = DICT + 2 * (MIB as u64 + PIECE);
+    let join = |sizes: &[usize]| {
+        let runs: Vec<_> = sizes
+            .iter()
+            .zip(1..)
+            .map(|(&len, seed)| copy_run(&pseudo_random(len * MIB, seed)))
+            .collect();
+        join_runs(&runs)
+    };
+    for (sizes, chased) in [
+        (&[1, 1, 1, 1, 1, 1][..], 0),
+        // One that fits only where the dictionary would be.
+        (&[1, 3, 1, 1], 0),
+        (&[1, 1, 5, 1, 1], 5),
+        (&[5, 1, 1, 5, 1], 10),
+        (&[1, 1, 1, 5], 5),
+    ] {
+        let (packed, plain) = join(sizes);
+        for threads in [2usize, 4] {
+            let ctx = format!("{sizes:?} threads={threads}");
+            let mut dec = Lzma2AdaptiveDecoder::new(PROP, &opts(threads, LIMIT)).expect("props");
+            dec.set_dictionary_charged(true);
+            let source = Arc::new(Positional::new(packed.clone()));
+            dec.set_source(source, 0, u64::MAX, PIECE as usize)
+                .expect("source");
+            let mut sink = Sink::default();
+            loop {
+                let status = dec.drain_upto(100_000, |off, b| sink.put(off, b));
+                let dict = if dec.chase_decoded_bytes() > 0 {
+                    DICT
+                } else {
+                    0
+                };
+                let held = dec.held_bytes() + dec.parked_bytes();
+                assert!(held + dict <= LIMIT, "{ctx}: {held} and {dict}");
+                assert!(dec.memory_limit() <= LIMIT - dict, "{ctx}");
+                if status.expect("drain") == DrainStatus::Finished {
+                    break;
+                }
+            }
+            assert!(sink.bytes() == plain, "{ctx}: other bytes");
+            assert!(dec.ledger().peak_held_bytes <= LIMIT, "{ctx}");
+            assert!(
+                dec.chase_decoded_bytes() >= (chased * MIB) as u64,
+                "{ctx}: {} on the calling thread",
+                dec.chase_decoded_bytes()
+            );
+            assert_eq!(dec.chase_decoded_bytes() == 0, chased == 0, "{ctx}");
+        }
+    }
+}
+
+/// The error a stream ends in is the same one whichever way the dictionary
+/// is counted, and nothing before it is lost.
+#[test]
+fn a_charged_dictionary_changes_no_error() {
+    let (prop, packed, plain) = multi_run(&["text.p1.xz", "mixed.p1.xz"], 2);
+    for at in (0..packed.len()).step_by(packed.len() / 29) {
+        let mut bad = packed.clone();
+        bad[at] ^= 0x6B;
+        for data in [&bad[..], &packed[..at]] {
+            let [plainly, charged] = [false, true].map(|on| {
+                let mut dec = Lzma2AdaptiveDecoder::new(prop, &opts(3, u64::MAX)).expect("props");
+                dec.set_dictionary_charged(on);
+                let source = Arc::new(Positional::new(data.to_vec()));
+                dec.set_source(source, 0, u64::MAX, 4096).expect("source");
+                let (sink, res) = drain_source(&mut dec);
+                (sink.bytes(), res)
+            });
+            assert_eq!(charged.1, plainly.1, "at={at}");
+            assert!(charged.0 == plainly.0, "at={at}: other bytes");
+            if data.len() == at {
+                assert!(plain.starts_with(&charged.0), "at={at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_truncated_source_delivers_what_comes_before_the_cut() {
+    let (prop, packed, plain) = multi_run(&["text.p1.xz", "mixed.p1.xz"], 2);
+    let mut scanner = Lzma2RunScanner::new();
+    scanner.feed(&packed).expect("scan");
+    let runs: Vec<_> = core::iter::from_fn(|| scanner.next_run()).collect();
+    assert_eq!(runs.len(), 4);
+    for threads in [1usize, 4] {
+        for cut in (0..packed.len())
+            .step_by(packed.len() / 23)
+            .chain([packed.len() - 1])
+        {
+            let whole = runs
+                .iter()
+                .take_while(|r| r.in_offset + r.packed_len <= cut as u64)
+                .last()
+                .map_or(0, |r| (r.out_offset + r.unpacked_len) as usize);
+            // Cut by the bound, and by the source itself ending.
+            for (data, len) in [(&packed[..], cut as u64), (&packed[..cut], u64::MAX)] {
+                let mut dec =
+                    Lzma2AdaptiveDecoder::new(prop, &opts(threads, u64::MAX)).expect("props");
+                dec.set_source(Arc::new(Positional::new(data.to_vec())), 0, len, 4096)
+                    .expect("source");
+                let (sink, res) = drain_source(&mut dec);
+                assert_eq!(res, Err(Error::Truncated), "threads={threads} cut={cut}");
+                let got = sink.bytes();
+                assert!(got.len() >= whole, "threads={threads} cut={cut}");
+                assert!(plain.starts_with(&got), "threads={threads} cut={cut}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_damaged_source_fails_as_the_fed_stream_does() {
+    let (prop, packed, _) = multi_run(&["text.p1.xz", "mixed.p1.xz"], 2);
+    let mut refused = 0;
+    let mut unscannable = 0;
+    for at in (0..packed.len())
+        .step_by(packed.len() / 61)
+        .chain([1, 3, 4, 5])
+    {
+        let mut bad = packed.clone();
+        bad[at] ^= 0x6B;
+        let scans = {
+            let mut s = Lzma2RunScanner::new();
+            s.feed(&bad).is_ok() && s.finished()
+        };
+        for threads in [1usize, 4] {
+            let fed = run_adaptive(prop, &bad, usize::MAX >> 1, threads, u64::MAX);
+            let (sink, res) = run_source(prop, &bad, 4096, threads, u64::MAX);
+            let ctx = format!("threads={threads} at={at}");
+            match fed {
+                Ok(fed) => {
+                    assert_eq!(res, Ok(()), "{ctx}");
+                    assert!(sink.bytes() == fed.bytes(), "{ctx}: other bytes");
+                }
+                Err(e) => {
+                    assert!(res.is_err(), "{ctx}: accepted, fed gives {e}");
+                    // Headers that scan put the same runs on the same
+                    // decoders, and the error is the same one.
+                    if scans {
+                        assert_eq!(res, Err(e), "{ctx}");
+                    }
+                    refused += 1;
+                }
+            }
+        }
+        unscannable += usize::from(!scans);
+    }
+    assert!(refused > 0 && unscannable > 0, "{refused} {unscannable}");
+}
+
+#[test]
+fn a_failed_read_comes_back_with_the_sources_error() {
+    let (prop, packed, plain) = multi_run(&["text.p1.xz", "mixed.p1.xz"], 3);
+    for threads in [1usize, 4] {
+        for part in [0, 1, 3, 5, 7] {
+            let mut source = Positional::new(packed.clone());
+            source.fails_at = packed.len() as u64 * part / 8;
+            let mut dec = Lzma2AdaptiveDecoder::new(prop, &opts(threads, u64::MAX)).expect("props");
+            dec.set_source(Arc::new(source), 0, u64::MAX, 4096)
+                .expect("source");
+            let (sink, res) = drain_source(&mut dec);
+            assert_eq!(res, Err(Error::Read), "threads={threads} part={part}");
+            assert!(plain.starts_with(&sink.bytes()));
+            let error = dec.take_read_error().expect("the source's error");
+            assert_eq!(error.to_string(), "source marker");
+            assert!(dec.take_read_error().is_none());
+        }
+    }
+}
+
+#[test]
+fn a_decoder_takes_fed_input_or_a_source_and_not_both() {
+    let source = || Arc::new(Positional::new(vec![0]));
+    let mut dec = Lzma2AdaptiveDecoder::new(0, &opts(2, u64::MAX)).expect("props");
+    assert_eq!(dec.set_source(source(), 0, 1, 0), Err(Error::Param));
+    dec.set_source(source(), 0, 1, 64).expect("source");
+    assert_eq!(dec.set_source(source(), 0, 1, 64), Err(Error::Param));
+    assert_eq!(dec.feed(&[0]), Err(Error::Param));
+    assert_eq!(dec.feed_owned(vec![0]), Err(Error::Param));
+    assert_eq!(dec.feed_shared(&Arc::new(vec![0]), 0..1), Err(Error::Param));
+    dec.cancel();
+
+    let mut dec = Lzma2AdaptiveDecoder::new(0, &opts(2, u64::MAX)).expect("props");
+    dec.feed(&[0]).expect("feed");
+    assert_eq!(dec.set_source(source(), 0, 1, 64), Err(Error::Param));
+    dec.cancel();
+    assert_eq!(dec.set_source(source(), 0, 1, 64), Err(Error::Cancelled));
 }

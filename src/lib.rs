@@ -102,7 +102,7 @@ pub use mt::{
     Lzma2MtOptions, Lzma2ParallelDecoder, Lzma2ParallelReader, ReadAt, mt_memory_estimate,
 };
 #[cfg(feature = "std")]
-pub use reader::{Lzma2Reader, LzmaReader};
+pub use reader::{Lzma2Reader, LzmaReader, ReaderMemory};
 #[cfg(feature = "std")]
 pub use window::{WindowAllocError, WindowAllocator, WindowBacking, WindowMemory};
 #[cfg(feature = "xz")]

@@ -117,6 +117,11 @@ updates its entry in the same commit; a new surface lands with one.
   and owned memory, and checks every window asked for against the bound
   and the windows alive at once against `max_windows()`. The decode loops receive the same base pointer shape
   as with a `Vec`.
+- Dictionaries and probability tables reused through `ReaderMemory`, which
+  reach the decode loops holding an earlier stream's contents and may be
+  longer than the stream needs: the `reader::reuse_tests::` cases decode on
+  buffers filled with non-zero garbage and compare with new ones, and the
+  `decode_reused` fuzz target does the same for arbitrary streams.
 - Shared finder storage and borrowed direct-input lifetime/ownership in
   `run_block`: `a_direct_block_is_read_as_the_copied_window_is` in
   `src/enc/lz_find_mt.rs`, native and Miri; native producer panic,
@@ -136,9 +141,12 @@ updates its entry in the same commit; a new surface lands with one.
   by `owned_blocks_match_copied_windows_and_return_their_allocation` in
   `src/enc/lzma2_enc.rs`, natively and under Miri, including write errors
   and reuse through both owned and copied windows.
-- macOS `reclaim_surplus_output` consumes a surplus byte Vec and advises
-  only complete pages inside that allocation with `MADV_FREE` before
-  deallocation. No advised bytes are read again; other slots are untouched.
+- macOS `release_large` in `src/buffer.rs` consumes a large byte Vec and
+  advises only complete pages inside that allocation with `MADV_FREE` before
+  deallocation. No advised bytes are read again. The encoder gives it surplus
+  block outputs; other slots are untouched.
+  `releasing_a_large_buffer_leaves_its_neighbours` covers sizes either side
+  of the boundary and buffers with capacity beyond their length.
   `reclaiming_surplus_output_preserves_live_allocations` exercises the
   real FFI and verifies neighboring buffers and delivery natively. Large
   consumed buffers first use `shrink_result` to reduce allocator retention;

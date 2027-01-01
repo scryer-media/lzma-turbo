@@ -25,6 +25,7 @@ mod lzma2;
 mod mtdec;
 mod pool;
 pub(crate) mod segq;
+mod source;
 // Only the encoder's `MtCoder` port uses these; the decoder's ring needs
 // nothing but `Event`.
 #[cfg(feature = "enc")]

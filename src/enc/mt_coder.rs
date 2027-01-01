@@ -34,7 +34,7 @@ use alloc::vec::Vec;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::enc::stream::SeqInStream;
+use crate::enc::stream::{AtInput, AtStream, SeqInStream};
 use crate::error::Error;
 use crate::mt::event::Event;
 use crate::mt::sync::Semaphore;
@@ -107,6 +107,21 @@ pub(crate) trait MtCoderCallback: Sync {
             .map(|()| false)
     }
 
+    /// Codes a block its own thread reads by position, outside the read
+    /// token. With `ordered` the caller holds the write turn, and the answer
+    /// is [`Self::code_ordered`]'s. Only a callback given [`MtInput::At`] is
+    /// asked.
+    fn code_at(
+        &self,
+        _coder_index: usize,
+        _out_buf_index: usize,
+        _src: &mut AtStream<'_>,
+        _finished: bool,
+        _ordered: bool,
+    ) -> Result<bool, Error> {
+        Err(Error::InternalFailure)
+    }
+
     /// C: `IMtCoderCallback2::Write`. Emits a finished block; called in block
     /// order.
     fn write(&self, out_buf_index: usize) -> Result<(), Error>;
@@ -124,6 +139,10 @@ pub(crate) enum MtInput<'a> {
     /// read token. The `Send` bound is what lets that worker be another
     /// thread; the C has no such bound because it has no such check.
     Stream(Mutex<&'a mut (dyn SeqInStream + Send)>),
+    /// A range that can be read at any offset. Each worker takes its own
+    /// subrange under the read token and reads it while coding, so no block
+    /// is held whole. C: none.
+    At(&'a AtInput<'a>),
 }
 
 /// C: `CMtCoder`, the input half.
@@ -356,6 +375,7 @@ impl<'a, 'i, 'c> Run<'a, 'i, 'c> {
             let mut res = self.get_error();
             let mut size = 0usize;
             let mut in_data: Option<&[u8]> = None;
+            let mut in_at: Option<AtStream<'_>> = None;
             let mut finished = true;
             let mut read_processed = 0u64;
 
@@ -395,6 +415,14 @@ impl<'a, 'i, 'c> Run<'a, 'i, 'c> {
                         read_processed += size as u64;
                         guard.read_processed = read_processed;
                         finished = data.len() == read_processed as usize;
+                    }
+                    MtInput::At(from) => {
+                        let rem = from.len - guard.read_processed;
+                        let len = rem.min(self.coder.block_size as u64);
+                        in_at = Some(from.block(guard.read_processed, len));
+                        read_processed = guard.read_processed + len;
+                        guard.read_processed = read_processed;
+                        finished = from.len == read_processed;
                     }
                 }
             }
@@ -452,16 +480,23 @@ impl<'a, 'i, 'c> Run<'a, 'i, 'c> {
                     head
                 };
                 buf_index = Some(bufi);
-                let encoded = match in_data {
-                    Some(src) if owns_write_turn => {
+                let encoded = match (in_data, in_at) {
+                    (_, Some(mut src)) => self.coder.callback.code_at(
+                        index,
+                        bufi,
+                        &mut src,
+                        finished,
+                        owns_write_turn,
+                    ),
+                    (Some(src), None) if owns_write_turn => {
                         self.coder.callback.code_ordered(index, bufi, src, finished)
                     }
-                    Some(src) => self
+                    (Some(src), None) => self
                         .coder
                         .callback
                         .code(index, bufi, src, finished)
                         .map(|()| false),
-                    None => {
+                    (None, None) => {
                         in_buf.truncate(size);
                         if owns_write_turn {
                             self.coder.callback.code_owned_ordered(

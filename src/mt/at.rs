@@ -77,16 +77,29 @@ impl ReadAt for std::fs::File {
 /// Fills `buf` from `offset`, or fails with [`Error::Truncated`] if the
 /// source ends first.
 fn read_exact_at<S: ReadAt + ?Sized>(src: &S, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    if fill_at(src, buf, offset)? < buf.len() {
+        return Err(Error::Truncated.into());
+    }
+    Ok(())
+}
+
+/// Reads from `offset` until `buf` is full or the source ends, and returns
+/// how much was read.
+pub(crate) fn fill_at<S: ReadAt + ?Sized>(
+    src: &S,
+    buf: &mut [u8],
+    offset: u64,
+) -> io::Result<usize> {
     let mut done = 0usize;
     while done < buf.len() {
         match src.read_at(&mut buf[done..], offset + done as u64) {
-            Ok(0) => return Err(Error::Truncated.into()),
+            Ok(0) => break,
             Ok(n) => done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(done)
 }
 
 /// A positional source read in order, for the paths that hand the stream to
@@ -112,7 +125,7 @@ impl<S: ReadAt + ?Sized> Read for InOrder<'_, S> {
 
 /// The bytes read per chunk header while scanning. A header is at most six
 /// bytes; the rest of the read is payload the scanner steps over.
-const SCAN_READ: usize = 64;
+pub(crate) const SCAN_READ: usize = 64;
 
 /// What a worker is handed: a run to decode, or the offset from which the
 /// stream has to be given to [`Lzma2ParallelDecoder::decode`] instead.

@@ -8,6 +8,34 @@ marker fix for chunked input reported in
 Vector generation verifies both the CLI and liblzma versions and ignores
 per-user XZ options so local settings cannot change the committed fixtures.
 
+## 0.12.7 - unreleased
+
+`ReaderMemory` carries the dictionary, the probability table and the input
+buffer of a finished `Lzma2Reader` or `LzmaReader` to the next one, for
+callers that decode many short streams. `Lzma2Reader::with_memory` and
+`LzmaReader::with_props_and_memory` start on it, and `into_memory` on either
+hands it back. The output and the errors are those of a reader with new
+buffers. The memory limit is held against the buffers as they are, and one
+larger than the stream needs is released when it does not fit.
+
+`Lzma2AdaptiveDecoder::set_source` takes a source that can be read at any
+offset in place of fed input. Each run is read by the thread decoding it, a
+piece at a time, so a thread holds its run's output and one piece instead of
+the whole run packed and unpacked, and a memory limit admits runs by that.
+`take_read_error` hands back the source's own error. Fed input behaves as it
+did.
+
+`Lzma2AdaptiveDecoder::set_dictionary_charged` counts the dictionary of runs
+decoded on the calling thread against the memory limit from when it is first
+needed, so that runs decoded by workers have the whole limit until then. Off
+by default.
+
+`Lzma2Encoder::encode_at` encodes a range of a source that can be read at any
+offset. Each block thread reads its own block through the match finder's
+window while compressing it, where `encode_mt` first copies the whole block.
+The output is that of `encode_to_vec`. `mem_usage_per_thread_at` is the memory
+estimate for it, and `take_read_error` hands back the source's own error.
+
 ## 0.12.6 - 2026-12-26
 
 Use crc-turbo 2 for CRC-32 and CRC-64/XZ, including its vector path for long
