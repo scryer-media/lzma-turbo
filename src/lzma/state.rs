@@ -192,13 +192,49 @@ impl LzmaDec {
 
     fn with_dic(prop: LzmaProps, dic: DicBuf) -> Result<Self, Error> {
         let dic_buf_size = dic.len();
-        let num_probs = lzma_props_get_num_probs(prop.lc, prop.lp);
+        Self::with_buffers(prop, dic, dic_buf_size, Vec::new())
+    }
 
-        let mut probs = Vec::new();
-        probs
-            .try_reserve_exact(num_probs)
-            .map_err(|_| Error::Alloc)?;
-        probs.resize(num_probs, 0);
+    /// As [`LzmaDec::new`], on a dictionary and a probability table that an
+    /// earlier decoder may have written. A buffer too short for `prop` is
+    /// released before its replacement is allocated; a longer one is used up
+    /// to what `prop` needs, so output is cut where a new decoder cuts it.
+    ///
+    /// Neither buffer is cleared. No dictionary byte is read before this
+    /// stream has written it, as for caller memory above, and
+    /// [`LzmaDec::reset_state`] writes every probability the stream's
+    /// `lc`/`lp` can reach before the first symbol is decoded, whatever the
+    /// table held.
+    #[cfg(feature = "std")]
+    pub(crate) fn with_used_buffers(
+        prop: LzmaProps,
+        mut dic: Vec<u8>,
+        probs: Vec<u16>,
+    ) -> Result<Self, Error> {
+        let dic_buf_size = prop.dic_buf_size();
+        if dic.len() < dic_buf_size {
+            drop(dic);
+            dic = crate::buffer::zeroed_dic(dic_buf_size)?;
+        }
+        Self::with_buffers(prop, DicBuf::Owned(dic), dic_buf_size, probs)
+    }
+
+    /// `dic_buf_size` is at most `dic.len()`.
+    fn with_buffers(
+        prop: LzmaProps,
+        dic: DicBuf,
+        dic_buf_size: usize,
+        mut probs: Vec<u16>,
+    ) -> Result<Self, Error> {
+        debug_assert!(dic_buf_size <= dic.len());
+        let num_probs = lzma_props_get_num_probs(prop.lc, prop.lp);
+        if probs.len() < num_probs {
+            probs = Vec::new();
+            probs
+                .try_reserve_exact(num_probs)
+                .map_err(|_| Error::Alloc)?;
+            probs.resize(num_probs, 0);
+        }
 
         let mut p = LzmaDec {
             prop,
@@ -219,6 +255,14 @@ impl LzmaDec {
         };
         p.init();
         Ok(p)
+    }
+
+    /// The dictionary and the probability table, for
+    /// [`LzmaDec::with_used_buffers`]. Caller memory goes back to its
+    /// allocator and leaves no dictionary.
+    #[cfg(feature = "std")]
+    pub(crate) fn into_buffers(mut self) -> (Vec<u8>, Vec<u16>) {
+        (self.dic.take_vec(), self.probs)
     }
 
     /// C: `LzmaDec_Init`.

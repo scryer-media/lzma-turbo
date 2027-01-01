@@ -162,3 +162,7 @@ The `decode_lzma2_at` target puts the same arbitrary bytes at an offset inside
 a larger source and requires `Lzma2ParallelDecoder::decode_at` to write
 exactly what `decode` writes, and to accept or refuse the stream as `decode`
 does.
+
+The `decode_reused` target decodes arbitrary LZMA and LZMA2 bytes on the
+buffers an earlier stream left in a `ReaderMemory` and on new ones, and
+requires the same reads and the same error from both.

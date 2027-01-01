@@ -8,6 +8,16 @@ marker fix for chunked input reported in
 Vector generation verifies both the CLI and liblzma versions and ignores
 per-user XZ options so local settings cannot change the committed fixtures.
 
+## 0.12.7 - unreleased
+
+`ReaderMemory` carries the dictionary, the probability table and the input
+buffer of a finished `Lzma2Reader` or `LzmaReader` to the next one, for
+callers that decode many short streams. `Lzma2Reader::with_memory` and
+`LzmaReader::with_props_and_memory` start on it, and `into_memory` on either
+hands it back. The output and the errors are those of a reader with new
+buffers. The memory limit is held against the buffers as they are, and one
+larger than the stream needs is released when it does not fit.
+
 ## 0.12.6 - 2026-12-26
 
 Use crc-turbo 2 for CRC-32 and CRC-64/XZ, including its vector path for long
