@@ -648,6 +648,11 @@ jobs:
           LZMA_ORACLE_REQUIRE: "1"
           LZMA_ORACLE_REQUIRE_ASM: ${{ matrix.require_asm }}
         run: LZMA_SDK="$RUNNER_TEMP/lzma-sdk" cargo nextest run --no-fail-fast --locked -p sdk-oracle
+      - name: The SDK's encoder, called as this crate's is
+        if: runner.os != 'Windows'
+        env:
+          LZMA_ENCODER_ORACLE_REQUIRE: "1"
+        run: LZMA_SDK="$RUNNER_TEMP/lzma-sdk" cargo nextest run --no-fail-fast --locked -p sdk-encoder
       - name: Run doctests
         env:
           LZMA_ORACLE_REQUIRE: "1"
