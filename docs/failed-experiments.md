@@ -70,6 +70,13 @@ compared with.
   223M to 212M against 2.73G cycles of LZMA decoding: -0.26% overall, within
   noise on every lane. It stays behind `kernel-ab` (`LZMA_TURBO_BCJ2=sdk`).
   `docs/mac-fleet-audit.md:3256`.
+- **Returning a freed run output's pages to the system under a memory
+  limit** (`MADV_FREE` before the free, for buffers over 8 MiB on macOS). Peak
+  footprint of a fed eight-thread decode did not fall on 128 MiB runs (1,156
+  to 1,153 MiB under 1 GiB, 727 to 709 MiB under 512 MiB) and rose on mixed
+  run sizes: 516 to 1,011 MiB under 512 MiB at eight threads, 515 to 639 MiB
+  at two. Instructions were equal. Three interleaved rounds on an M5 Max
+  under load; with workers reading runs by position it changed nothing.
 - **Borrowed delivery on the non-solid single-thread path.** About 0.7%
   faster, but streaming RSS went over the regression limit (+15.58% against
   the SDK). `docs/mac-fleet-audit.md`, borrowed-delivery section.
