@@ -21,6 +21,11 @@
 //! decode the identical runs found by the identical [`Lzma2RunScanner`], so
 //! switching between them cannot change the output.
 //!
+//! A stream that is already all there can be given to
+//! [`set_source`](Lzma2AdaptiveDecoder::set_source) instead of being fed.
+//! The runs are then read by whoever decodes them, a piece at a time, and
+//! their input is never held whole.
+//!
 //! C: nothing. See [`super::pool`] for why the `MtDec` ring could not be bent
 //! into this shape, and `docs/porting.md` for the record of the deviation.
 
@@ -35,10 +40,12 @@ use crate::lzma2::Lzma2Decoder;
 
 use crate::lzma2::scan::{Lzma2Run, Lzma2RunScanner, MAX_RUNS_AHEAD, reserve_run};
 use crate::mt::Lzma2MtOptions;
+use crate::mt::at::ReadAt;
 #[cfg(feature = "crc")]
 use crate::mt::checksum::{BlockChecks, ChecksumPlan, Segmenter};
 use crate::mt::pool::{Done, Job, Pool, locate};
 use crate::mt::segq::{PIECE_OVERHEAD, SegQueue};
+use crate::mt::source::RunSource;
 
 /// How much of the single-threaded decoder's dictionary is filled before it is
 /// handed to the caller. C: `props.outStep_ST`.
@@ -229,6 +236,11 @@ pub struct Lzma2AdaptiveDecoder {
     stats: Stats,
     dict_prop: u8,
     memory_limit: u64,
+    /// Whether the chase decoder's dictionary counts against the limit, and
+    /// what it counts for: nothing until it is allocated. See
+    /// [`Lzma2AdaptiveDecoder::set_dictionary_charged`].
+    charge_dic: bool,
+    dic_charge: u64,
     threads: usize,
     /// The threads the caller reads ahead for. See
     /// [`Lzma2AdaptiveDecoder::set_read_ahead`].
@@ -248,6 +260,11 @@ pub struct Lzma2AdaptiveDecoder {
     // lets go rather than when the cursor passes it.
     segs: SegQueue,
     input_done: bool,
+    /// Where the input is read from, when it is not fed. Everything above
+    /// stays empty then. `AssertUnwindSafe` keeps the decoder's auto traits
+    /// as they are without a source: a read that panicked leaves buffers
+    /// whose contents are not looked at again.
+    from: core::panic::AssertUnwindSafe<Option<RunSource>>,
 
     // Run discovery.
     scanner: Lzma2RunScanner,
@@ -321,6 +338,12 @@ pub struct Lzma2AdaptiveDecoder {
     /// decoder last failed with, for
     /// [`Lzma2AdaptiveDecoder::take_window_error`].
     window_err: core::panic::AssertUnwindSafe<Option<crate::WindowAllocError>>,
+    /// The source's own error for the earliest failed run, as
+    /// `failed_window` is the allocator's.
+    failed_read: core::panic::AssertUnwindSafe<Option<std::io::Error>>,
+    /// The source's own error behind the [`Error::Read`] the decoder last
+    /// failed with, for [`Lzma2AdaptiveDecoder::take_read_error`].
+    read_err: core::panic::AssertUnwindSafe<Option<std::io::Error>>,
     /// The unpacked length of the runs out with workers. Charged and refunded
     /// from the figure the job carries, so it cannot drift from the buffers it
     /// stands for.
@@ -414,6 +437,8 @@ impl Lzma2AdaptiveDecoder {
             stats: Stats::default(),
             dict_prop,
             memory_limit: super::mt_memory_budget(options.memory_limit),
+            charge_dic: false,
+            dic_charge: 0,
             threads: options.threads.max(1),
             read_ahead: 0,
             hand_back_waits: false,
@@ -422,6 +447,7 @@ impl Lzma2AdaptiveDecoder {
             input_refused: false,
             segs: SegQueue::default(),
             input_done: false,
+            from: core::panic::AssertUnwindSafe(None),
             scanner: Lzma2RunScanner::new(),
             pending: VecDeque::new(),
             stream_end: None,
@@ -450,6 +476,8 @@ impl Lzma2AdaptiveDecoder {
             ready_lent: 0,
             failed_window: core::panic::AssertUnwindSafe(None),
             window_err: core::panic::AssertUnwindSafe(None),
+            failed_read: core::panic::AssertUnwindSafe(None),
+            read_err: core::panic::AssertUnwindSafe(None),
             outstanding_unpacked: 0,
             outstanding_packed: 0,
             ready_bytes: 0,
@@ -528,6 +556,84 @@ impl Lzma2AdaptiveDecoder {
     /// when it has been taken.
     pub fn take_window_error(&mut self) -> Option<crate::WindowAllocError> {
         self.window_err.0.take()
+    }
+
+    /// Reads the stream from `source` instead of having it fed: it starts at
+    /// `offset` and takes up at most `len` bytes, [`u64::MAX`] when it simply
+    /// ends at its end marker. Set it before anything is fed; there is then
+    /// nothing to feed, and [`drain`](Self::drain) is called until it says
+    /// [`DrainStatus::Finished`].
+    ///
+    /// A run that is fed is held whole, packed, until a worker has decoded
+    /// it. Here whoever decodes a run reads it, `piece` bytes at a time into
+    /// one buffer that size, so each thread holds its run's output and one
+    /// piece. [`held_bytes`](Self::held_bytes), the limit and
+    /// [`memory_limit`](Self::memory_limit) count that and not the run's
+    /// packed length, and a run is decoded on a worker wherever the two fit.
+    ///
+    /// The runs are found from their chunk headers, which a drain reads on
+    /// the calling thread, one small read per chunk, a run ahead of the one
+    /// dispatched. Reads come from several threads at once, each for a run of
+    /// its own.
+    ///
+    /// The output is what feeding the same bytes gives. Where a header cannot
+    /// be read or is damaged, the run it is in is decoded on the calling
+    /// thread, so everything that decodes before the damage is delivered
+    /// before the error is. A source that fails fails the decode, in order,
+    /// with [`Error::Read`], and [`take_read_error`](Self::take_read_error)
+    /// hands back its own error; one that ends early gives
+    /// [`Error::Truncated`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Param`] if `piece` is zero, a source is already set or input
+    /// has been fed; feeding after this is the same error.
+    /// [`Error::Cancelled`] after [`cancel`](Self::cancel).
+    pub fn set_source(
+        &mut self,
+        source: Arc<dyn ReadAt + Send + Sync>,
+        offset: u64,
+        len: u64,
+        piece: usize,
+    ) -> Result<(), Error> {
+        if self.cancelled {
+            return Err(Error::Cancelled);
+        }
+        if piece == 0 || self.from.0.is_some() || self.segs.end() != 0 || self.input_done {
+            return Err(Error::Param);
+        }
+        self.from.0 = Some(RunSource::new(source, offset, len, piece));
+        self.input_done = true;
+        Ok(())
+    }
+
+    /// The source's own error behind the [`Error::Read`] the decoder last
+    /// failed with, once; `None` after any other error, or when it has been
+    /// taken.
+    pub fn take_read_error(&mut self) -> Option<std::io::Error> {
+        self.read_err.0.take()
+    }
+
+    /// What a run of `packed_len` bytes holds of its input at once.
+    fn in_ram(&self, packed_len: u64) -> u64 {
+        self.from.0.as_ref().map_or(packed_len, RunSource::piece)
+    }
+
+    /// The size input comes in: the caller's pieces, or the source's.
+    fn piece(&self) -> u64 {
+        self.from
+            .0
+            .as_ref()
+            .map_or_else(|| self.segs.piece_size(), RunSource::piece)
+            .max(MIN_PIECE)
+    }
+
+    /// The source's buffers being read into, and those parked.
+    fn source_bytes(&self) -> (u64, u64) {
+        self.from
+            .0
+            .as_ref()
+            .map_or((0, 0), |f| (f.in_use(), f.parked()))
     }
 
     /// Whether a run of `unpacked_len` bytes is decoded into a lent window.
@@ -731,9 +837,9 @@ impl Lzma2AdaptiveDecoder {
     /// run to count them against.
     #[must_use]
     pub fn ledger(&self) -> AdaptiveLedger {
-        let parked = self.spare_cap + self.segs.spare_bytes();
+        let parked = self.parked_bytes();
         AdaptiveLedger {
-            input_bytes: self.segs.held_bytes() - self.segs.spare_bytes(),
+            input_bytes: self.input_held(),
             runs_out_bytes: self.outstanding_bytes,
             runs_waiting_bytes: self.ready_cap,
             parked_bytes: parked,
@@ -834,7 +940,12 @@ impl Lzma2AdaptiveDecoder {
     /// [`set_memory_limit`](Lzma2AdaptiveDecoder::set_memory_limit).
     #[must_use]
     pub fn held_bytes(&self) -> u64 {
-        self.segs.held_bytes() - self.segs.spare_bytes() + self.outstanding_bytes + self.ready_cap
+        self.input_held() + self.outstanding_bytes + self.ready_cap
+    }
+
+    /// The input pieces in use, fed or read.
+    fn input_held(&self) -> u64 {
+        self.segs.held_bytes() - self.segs.spare_bytes() + self.source_bytes().0
     }
 
     /// The buffers parked for reuse: output buffers kept for the next runs,
@@ -848,7 +959,7 @@ impl Lzma2AdaptiveDecoder {
     /// without it.
     #[must_use]
     pub fn parked_bytes(&self) -> u64 {
-        self.spare_cap + self.segs.spare_bytes()
+        self.spare_cap + self.segs.spare_bytes() + self.source_bytes().1
     }
 
     /// Everything held, in use and parked: what the limit governs.
@@ -929,12 +1040,17 @@ impl Lzma2AdaptiveDecoder {
         {
             limit = limit.max(held.saturating_add(self.growth(run.unpacked_len)));
         }
-        limit.min(self.memory_limit)
+        limit.min(self.runs_limit())
+    }
+
+    /// What the caller's limit leaves for everything but the dictionary.
+    fn runs_limit(&self) -> u64 {
+        self.memory_limit.saturating_sub(self.dic_charge)
     }
 
     /// The limit the decoder works to: the caller's, or the pair bound.
     fn limit(&self) -> u64 {
-        self.memory_limit.min(self.pair_bound())
+        self.runs_limit().min(self.pair_bound())
     }
 
     /// One run pair - its input and its output - for every thread, and one or
@@ -977,7 +1093,7 @@ impl Lzma2AdaptiveDecoder {
         // that a pair per thread is not refused for the bookkeeping of the
         // pieces it is held in. It follows the bound and not the pieces held,
         // so the bound stays what the runs make it.
-        let piece = self.segs.piece_size().max(MIN_PIECE);
+        let piece = self.piece();
         let pieces = bytes.div_ceil(piece).saturating_add(1);
         bytes.saturating_add(pieces.saturating_mul(PIECE_OVERHEAD))
     }
@@ -989,7 +1105,7 @@ impl Lzma2AdaptiveDecoder {
         if run_in == 0 && run_out == 0 {
             return u64::MAX;
         }
-        let piece = self.segs.piece_size().max(MIN_PIECE);
+        let piece = self.piece();
         let pair = run_in.saturating_add(run_out).max(piece.saturating_mul(2));
         // The runs already handed out count at their own sizes, and a run
         // landed and waiting its turn holds its slot's output; only the slots
@@ -1001,6 +1117,7 @@ impl Lzma2AdaptiveDecoder {
         let idle = self.threads.saturating_sub(self.outstanding + landed);
         let in_hand = self
             .outstanding_packed
+            .saturating_add(self.source_bytes().0)
             .saturating_add(self.outstanding_bytes)
             .saturating_add(self.ready_cap)
             .saturating_add(pair.saturating_mul(idle as u64));
@@ -1014,6 +1131,14 @@ impl Lzma2AdaptiveDecoder {
         } else {
             piece.saturating_mul(2)
         };
+        // Nothing is read ahead from a source: a run's input is read as it is
+        // decoded.
+        if self.from.0.is_some() {
+            return pair
+                .saturating_mul(self.threads as u64)
+                .max(in_hand)
+                .saturating_add(slack);
+        }
         // Only idle active slots take runs from the front of pending. The
         // additional slots hold input only, at their own packed sizes: a
         // larger run behind small active runs must not inherit their bound.
@@ -1064,7 +1189,7 @@ impl Lzma2AdaptiveDecoder {
             (self.last_packed, self.out_ram(self.last_unpacked)),
             |(run_in, run_out), r| {
                 (
-                    run_in.max(r.packed_len),
+                    run_in.max(self.in_ram(r.packed_len)),
                     run_out.max(self.out_ram(r.unpacked_len)),
                 )
             },
@@ -1094,10 +1219,45 @@ impl Lzma2AdaptiveDecoder {
     /// waited on, as it would have been under that limit from the start.
     pub fn set_memory_limit(&mut self, limit: u64) {
         self.memory_limit = super::mt_memory_budget(limit);
-        let over = self.holding().saturating_sub(self.memory_limit);
+        self.fit_parked();
+    }
+
+    /// Counts the dictionary runs are decoded in on the calling thread against
+    /// the memory limit. Off by default: the dictionary is then outside the
+    /// limit, and a caller that has one budget for both sets it aside from the
+    /// start.
+    ///
+    /// On, the runs have the whole limit for as long as they all go to
+    /// workers. The first time one does not, the decoder waits until no run
+    /// is out and none is waiting to be handed over, gives back what is parked
+    /// over the smaller limit, and only then allocates the dictionary, which
+    /// stays and is charged from there on: [`memory_limit`](Self::memory_limit)
+    /// is lower by it. A dictionary that is lent
+    /// ([`with_window`](Self::with_window)) is charged nothing.
+    ///
+    /// Every later run decoded on the calling thread waits for the runs
+    /// before it as well, so what it decodes is never held behind them.
+    ///
+    /// The limit has to hold the dictionary and a piece of input. Under less,
+    /// the decode goes on in just those. Call it before anything is drained.
+    pub fn set_dictionary_charged(&mut self, on: bool) {
+        self.charge_dic = on;
+    }
+
+    /// Gives back what is parked over the limit.
+    fn fit_parked(&mut self) {
+        let over = self.holding().saturating_sub(self.runs_limit());
         if over > 0 {
             self.shed_parked(over, true);
         }
+    }
+
+    /// Whether the calling thread may decode now, or has to wait for the runs
+    /// before the one it would take. See [`Self::set_dictionary_charged`].
+    fn chase_may_step(&self) -> bool {
+        !self.charge_dic
+            || self.st_in_run
+            || (self.outstanding == 0 && self.ready.is_empty() && self.part.is_none())
     }
 
     /// What dispatching a run of `unpacked_len` bytes to a worker would add to
@@ -1112,14 +1272,16 @@ impl Lzma2AdaptiveDecoder {
     /// [`held_bytes`](Lzma2AdaptiveDecoder::held_bytes)), so it dispatches
     /// wherever this says the run fits beside what is in use.
     ///
-    /// Zero for a run whose output is lent through the backing of
-    /// [`Lzma2AdaptiveDecoder::with_window`].
+    /// Nothing for the output of a run that is lent through the backing of
+    /// [`Lzma2AdaptiveDecoder::with_window`]. With a source there is the piece
+    /// the run is read into as well.
     #[must_use]
     pub fn dispatch_cost(&self, unpacked_len: u64) -> u64 {
+        let input = self.from.0.as_ref().map_or(0, RunSource::piece);
         if self.lends(unpacked_len) {
-            return 0;
+            return input;
         }
-        unpacked_len.max(self.spare_out.last().map_or(0, |b| b.capacity() as u64))
+        input + unpacked_len.max(self.spare_out.last().map_or(0, |b| b.capacity() as u64))
     }
 
     /// What dispatching a run of `unpacked_len` bytes would add to
@@ -1128,6 +1290,7 @@ impl Lzma2AdaptiveDecoder {
     fn growth(&self, unpacked_len: u64) -> u64 {
         self.out_ram(unpacked_len)
             .saturating_sub(self.spare_out.last().map_or(0, |b| b.capacity() as u64))
+            .saturating_add(self.from.0.as_ref().map_or(0, RunSource::growth))
     }
 
     /// Gives back parked capacity until at least `want` bytes have gone or
@@ -1155,6 +1318,9 @@ impl Lzma2AdaptiveDecoder {
         let inputs = self.segs.shed_spare_down(want.saturating_sub(outputs));
         stat!(self.stats.shed_input_bytes += inputs;);
         let mut shed = outputs + inputs;
+        if let Some(from) = self.from.0.as_mut() {
+            shed += from.shed(want.saturating_sub(shed), all);
+        }
         if all
             && shed < want
             && let Some(last) = self.spare_out.pop()
@@ -1339,6 +1505,9 @@ impl Lzma2AdaptiveDecoder {
         if self.cancelled {
             return Err(Error::Cancelled);
         }
+        if self.from.0.is_some() {
+            return Err(Error::Param);
+        }
         if len == 0 || self.complete {
             return Ok(0);
         }
@@ -1465,7 +1634,7 @@ impl Lzma2AdaptiveDecoder {
         let retained_limit = self
             .limit()
             .saturating_add(self.segs.piece_size())
-            .min(self.memory_limit);
+            .min(self.runs_limit());
         let over = self.holding().saturating_sub(retained_limit);
         if self.segs.spare_bytes() > 0 && over > 0 {
             // Read only by the counters, which `adaptive-stats` compiles in.
@@ -1622,6 +1791,9 @@ impl Lzma2AdaptiveDecoder {
         self.outstanding_unpacked = 0;
         self.outstanding_lent = 0;
         self.outstanding_packed = 0;
+        if let Some(from) = self.from.0.as_mut() {
+            from.clear();
+        }
         // The pool is shut down above, so nothing else holds the input any
         // more and all of it can go at once.
         self.segs.clear();
@@ -1729,6 +1901,8 @@ impl Lzma2AdaptiveDecoder {
             match self.dispatch()? {
                 Dispatch::Sent => did = true,
                 Dispatch::Busy => {}
+                // Waited for below, as a busy worker is.
+                Dispatch::Chase if !self.chase_may_step() => {}
                 Dispatch::Chase => {
                     stat!(self.stats.chase_steps += 1;);
                     let step = self.st_step(&mut sink, &mut left);
@@ -1777,7 +1951,7 @@ impl Lzma2AdaptiveDecoder {
                         && !self.input_done
                         && !self.input_refused
                         && self.held_bytes() < self.limit();
-                    if !busy && !waiting_for_input {
+                    if !busy && !waiting_for_input && self.chase_may_step() {
                         stat!(self.stats.chase_steps_none_arm += 1;);
                         if self.st_step(&mut sink, &mut left)? {
                             did = true;
@@ -1797,6 +1971,9 @@ impl Lzma2AdaptiveDecoder {
                 // what is parked for the next piece or the next run never
                 // will be used.
                 self.segs.shed_spare();
+                if let Some(from) = self.from.0.as_mut() {
+                    from.clear();
+                }
                 self.spare_out.clear();
                 self.spare_cap = 0;
                 self.spare_lent.clear();
@@ -1858,6 +2035,9 @@ impl Lzma2AdaptiveDecoder {
         if self.scanner.finished() && self.scanner.pending_runs() == 0 {
             return Ok(());
         }
+        if self.from.0.is_some() {
+            return self.scan_source();
+        }
         // The scanner keeps its own position and its own state between
         // calls, so input that arrived in four pieces is walked as four
         // pieces: a header split across a boundary is resumed, not copied
@@ -1891,6 +2071,38 @@ impl Lzma2AdaptiveDecoder {
             if self.scanner.feed(piece)? == 0 && self.scanner.pending_runs() == 0 {
                 break;
             }
+        }
+        if self.scanner.finished() {
+            self.stream_end = Some(self.scanner.in_position());
+        }
+        Ok(())
+    }
+
+    /// Finds the next run in the source, if none is waiting to be taken.
+    ///
+    /// One run ahead and no further: a run waiting holds nothing, and the
+    /// headers behind it are the same reads now or later.
+    fn scan_source(&mut self) -> Result<(), Error> {
+        self.drop_passed_runs();
+        while self.pending.is_empty()
+            && (!self.scanner.finished() || self.scanner.pending_runs() != 0)
+        {
+            if self.scanner.pending_runs() != 0 {
+                reserve_run(&mut self.pending)?;
+                if let Some(r) = self.scanner.next_run() {
+                    self.pending.push_back(r);
+                }
+                // The calling thread can be past the headers already walked.
+                self.drop_passed_runs();
+                continue;
+            }
+            let Some(from) = self.from.0.as_mut() else {
+                break;
+            };
+            if from.unscannable {
+                break;
+            }
+            from.unscannable = from.step(&mut self.scanner).is_err();
         }
         if self.scanner.finished() {
             self.stream_end = Some(self.scanner.in_position());
@@ -1982,6 +2194,13 @@ impl Lzma2AdaptiveDecoder {
         // the pieces this run spanned have no holder left.
         drop(d.packed);
         self.segs.sweep();
+        let mut read_err = None;
+        if let Some(mut read) = d.read
+            && let Some(from) = self.from.0.as_mut()
+        {
+            read_err = read.err.take();
+            from.give_back(read, self.threads);
+        }
         match d.res {
             Ok(()) => {
                 #[cfg(feature = "crc")]
@@ -2005,6 +2224,7 @@ impl Lzma2AdaptiveDecoder {
                     _ => {
                         self.failed = Some((d.out_offset, located));
                         self.failed_window.0 = d.window_err;
+                        self.failed_read.0 = read_err;
                     }
                 }
             }
@@ -2085,6 +2305,7 @@ impl Lzma2AdaptiveDecoder {
                 self.cancel();
                 self.cancelled = false;
                 self.window_err.0 = self.failed_window.0.take();
+                self.read_err.0 = self.failed_read.0.take();
                 return Err(e);
             }
         }
@@ -2239,11 +2460,16 @@ impl Lzma2AdaptiveDecoder {
         let unlendable = self.lends(run.unpacked_len)
             && (unpacked > self.lent_max
                 || !self.window.as_ref().is_some_and(|w| w.admits(unpacked)));
-        let size = self.out_ram(run.unpacked_len) + run.packed_len;
+        let size = self.out_ram(run.unpacked_len) + self.in_ram(run.packed_len);
         if unlendable || size > self.limit() {
             stat!(self.stats.chase_too_big += 1;);
             self.refuse(Refusal::TooLarge);
             return Ok(Dispatch::Chase);
+        }
+        // The calling thread is in no run here, so a worker can have its
+        // buffer.
+        if let Some(from) = self.from.0.as_mut() {
+            from.rest();
         }
         if !self.room_for(run) && self.shed_for(run) {
             stat!(self.stats.shed += 1;);
@@ -2265,10 +2491,14 @@ impl Lzma2AdaptiveDecoder {
             });
         }
 
-        let Some(claim) = self
+        let claim = if self.from.0.is_some() {
+            Vec::new()
+        } else if let Some(claim) = self
             .segs
             .claim(run.in_offset..run.in_offset + run.packed_len)
-        else {
+        {
+            claim
+        } else {
             return Ok(Dispatch::None);
         };
 
@@ -2305,6 +2535,11 @@ impl Lzma2AdaptiveDecoder {
             self.owned_out(unpacked, run.unpacked_len)?
         };
 
+        let read = match self.from.0.as_mut() {
+            Some(from) => Some(from.claim(run)?),
+            None => None,
+        };
+
         let pool = self.pool.as_mut().expect("checked above");
         pool.dispatch(Job {
             #[cfg(feature = "crc")]
@@ -2313,6 +2548,7 @@ impl Lzma2AdaptiveDecoder {
             out_offset: run.out_offset,
             unpacked_len: unpacked,
             packed: claim,
+            read,
             out,
             window: if lent { self.window.clone() } else { None },
             held,
@@ -2358,11 +2594,14 @@ impl Lzma2AdaptiveDecoder {
         stat!(self.stats.sent += 1;);
         stat!(self.stats.worker_bytes += run.unpacked_len;);
         self.outstanding_unpacked += run.unpacked_len;
-        self.outstanding_packed += run.packed_len;
+        // From a source, the piece in use is counted where it is held.
+        if self.from.0.is_none() {
+            self.outstanding_packed += run.packed_len;
+        }
         self.outstanding += 1;
         self.outstanding_bytes += held;
         self.last_unpacked = run.unpacked_len;
-        self.last_packed = run.packed_len;
+        self.last_packed = self.in_ram(run.packed_len);
         self.next_index += 1;
         self.runs_claimed += 1;
         self.pending.pop_front();
@@ -2402,7 +2641,7 @@ impl Lzma2AdaptiveDecoder {
         if after <= self.limit() {
             return true;
         }
-        if after > self.memory_limit {
+        if after > self.runs_limit() {
             return false;
         }
         let landed = self.ready.len() + usize::from(self.part.is_some());
@@ -2426,7 +2665,10 @@ impl Lzma2AdaptiveDecoder {
     /// its pools for the runs after it.
     fn shed_for(&mut self, run: Lzma2Run) -> bool {
         let keep = self.spare_out.last().map_or(0, |b| b.capacity() as u64);
-        let unused = self.spare_cap - keep + self.segs.spare_bytes();
+        // Of a source's parked buffers the run takes one.
+        let pieces = self.source_bytes().1;
+        let unused =
+            self.spare_cap - keep + self.segs.spare_bytes() + pieces.saturating_sub(self.in_ram(0));
         if unused == 0 {
             return false;
         }
@@ -2442,6 +2684,13 @@ impl Lzma2AdaptiveDecoder {
             .saturating_sub(self.limit());
         self.shed_parked(over, false);
         true
+    }
+
+    /// What the chase decoder's dictionary takes in RAM.
+    fn chase_dictionary(&self) -> Result<u64, Error> {
+        let len = Lzma2Decoder::capped_props(self.dict_prop, u32::MAX)?.dic_buf_size();
+        let lent = self.window.as_ref().is_some_and(|w| w.covers(len));
+        Ok(if lent { 0 } else { len as u64 })
     }
 
     /// The chase decoder, its dictionary lent when the backing covers it.
@@ -2472,10 +2721,19 @@ impl Lzma2AdaptiveDecoder {
         if self.complete || self.failed.is_some() || *left == 0 {
             return Ok(false);
         }
-        if self.segs.piece_at(self.cursor_in).is_none() {
+        if let Some(from) = self.from.0.as_mut() {
+            if let Err((e, source)) = from.fill(self.cursor_in) {
+                self.read_err.0 = source;
+                return Err(e);
+            }
+        } else if self.segs.piece_at(self.cursor_in).is_none() {
             return Ok(false);
         }
         if self.st.is_none() {
+            if self.charge_dic {
+                self.dic_charge = self.chase_dictionary()?;
+                self.fit_parked();
+            }
             self.st = Some(self.chase_decoder()?);
             self.st_wr = 0;
         }
@@ -2493,7 +2751,11 @@ impl Lzma2AdaptiveDecoder {
         // One contiguous piece per step. The block decoder keeps its state
         // between calls, so a run spanning four pieces is decoded in four
         // steps and nothing is copied to make it look like one.
-        let piece = self.segs.piece_at(self.cursor_in).expect("checked above");
+        let piece = match self.from.0.as_ref() {
+            Some(from) => from.bytes_at(self.cursor_in),
+            None => self.segs.piece_at(self.cursor_in),
+        }
+        .expect("checked above");
         let (used, status) = dec.decode_block(limit, piece, FinishMode::Any)?;
         let produced = dec.dic_pos() - dic_pos;
 

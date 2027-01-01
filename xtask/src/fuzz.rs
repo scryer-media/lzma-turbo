@@ -40,6 +40,7 @@ const TARGETS: &[&str] = &[
     "decode_lzma2",
     "decode_lzma2_mt",
     "decode_lzma2_at",
+    "decode_reused",
     "decode_window",
     "decode_xz",
 ];
@@ -150,6 +151,8 @@ fn seed(root: &Path, target: &str, corpus: &Path) -> Result<(), String> {
         "decode_lzma2_at" => seed_lzma2(root, corpus, true),
         // The same `[shape, dict_prop, stream]` layout as `decode_lzma2`.
         "decode_window" => seed_lzma2(root, corpus, false),
+        // The same layout, as LZMA2 when the first byte's top bit is clear.
+        "decode_reused" => seed_lzma2(root, corpus, false),
         other => Err(format!("no seeds defined for {other}")),
     }
 }

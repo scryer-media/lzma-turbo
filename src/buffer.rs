@@ -42,6 +42,113 @@ pub(crate) fn zeroed_dic(len: usize) -> Result<Vec<u8>, Error> {
     Ok(dic)
 }
 
+/// The largest allocation Darwin's malloc serves from its medium-size zone;
+/// anything bigger is a large allocation of its own, cached with its pages
+/// when freed. The policies that release large buffers are drawn here.
+#[cfg(all(
+    feature = "std",
+    any(feature = "enc", all(test, target_os = "macos", not(miri)))
+))]
+pub(crate) const DARWIN_MEDIUM_MAX: usize = 8 << 20;
+
+/// Frees a buffer whose bytes are done with, so that its memory goes back to
+/// the system and not only to the allocator.
+///
+/// Darwin's allocator can keep a large freed block with its pages resident.
+/// There, only pages wholly owned by the allocation are discarded before it is
+/// freed; consuming the Vec prevents later reads of them. Buffers of
+/// [`DARWIN_MEDIUM_MAX`] or less, and every buffer elsewhere, are just freed.
+#[cfg(all(feature = "std", any(feature = "enc", test)))]
+pub(crate) fn release_large(data: Vec<u8>) {
+    #[cfg(all(target_os = "macos", not(miri)))]
+    discard_pages(data);
+    #[cfg(not(all(target_os = "macos", not(miri))))]
+    drop(data);
+}
+
+#[cfg(all(
+    feature = "std",
+    any(feature = "enc", test),
+    target_os = "macos",
+    not(miri)
+))]
+fn discard_pages(mut data: Vec<u8>) {
+    if data.capacity() <= DARWIN_MEDIUM_MAX {
+        return;
+    }
+    // A substantial shrink while still above the 8 MiB medium-size boundary
+    // releases the trailing mapping in place. Use the ordinary global
+    // allocator contract, not allocator-private entry points. Realloc refusal
+    // keeps the original allocation for the advice/free fallback.
+    const LARGE_REMAINDER: usize = DARWIN_MEDIUM_MAX + 1;
+    if data.len() >= LARGE_REMAINDER && data.capacity() / 2 >= LARGE_REMAINDER {
+        data.truncate(LARGE_REMAINDER);
+        data = shrink_result(data);
+    }
+    /// `MADV_FREE` in Darwin's `<sys/mman.h>`.
+    const MADV_FREE: core::ffi::c_int = 5;
+    unsafe extern "C" {
+        fn getpagesize() -> core::ffi::c_int;
+        fn madvise(
+            addr: *mut core::ffi::c_void,
+            len: usize,
+            advice: core::ffi::c_int,
+        ) -> core::ffi::c_int;
+    }
+    // SAFETY: getpagesize has no arguments or pointer preconditions.
+    let page = unsafe { getpagesize() };
+    if page <= 0 {
+        return;
+    }
+    let page = page as usize;
+    let offset = (page - data.as_ptr().addr() % page) % page;
+    let length = data.capacity().saturating_sub(offset) / page * page;
+    if length == 0 {
+        return;
+    }
+    // SAFETY: offset..offset+length consists only of complete pages inside
+    // this exclusively owned allocation. MADV_FREE retains the
+    // mapping but permits discarding its contents. This consumed byte Vec is
+    // only deallocated afterward; u8 has no destructor and no bytes are read.
+    // Refusal leaves ordinary allocator reclamation in place.
+    // `releasing_a_large_buffer_leaves_its_neighbours` checks this.
+    unsafe {
+        let _ = madvise(data.as_mut_ptr().add(offset).cast(), length, MADV_FREE);
+    }
+}
+
+/// Release unused output capacity when the allocator permits it. A completed
+/// stream remains usable if shrinking fails; do not invoke the allocation
+/// error handler for this optional reduction.
+#[cfg(all(
+    feature = "std",
+    any(feature = "enc", all(test, target_os = "macos", not(miri)))
+))]
+pub(crate) fn shrink_result(bytes: Vec<u8>) -> Vec<u8> {
+    let len = bytes.len();
+    if len == bytes.capacity() {
+        return bytes;
+    }
+    if len == 0 {
+        return Vec::new();
+    }
+    let layout = alloc::alloc::Layout::array::<u8>(bytes.capacity())
+        .expect("an existing byte vector has a valid allocation layout");
+    let mut bytes = core::mem::ManuallyDrop::new(bytes);
+    // SAFETY: the Vec owns a global-allocator allocation with this exact
+    // layout. The checks above establish 0 < len < capacity, so the new size
+    // is nonzero and fits isize. No other owner can access the allocation.
+    let ptr = unsafe { alloc::alloc::realloc(bytes.as_mut_ptr(), layout, len) };
+    if ptr.is_null() {
+        // A failed realloc leaves the original allocation and contents intact.
+        return core::mem::ManuallyDrop::into_inner(bytes);
+    }
+    // SAFETY: successful realloc transfers ownership to ptr, preserves the
+    // initialized len bytes, and supplies a u8 allocation of exactly len.
+    // ManuallyDrop prevents freeing the old, now invalid allocation.
+    unsafe { Vec::from_raw_parts(ptr, len, len) }
+}
+
 /// The decoder's dictionary: its own zeroed allocation, or memory a caller
 /// lent it through [`crate::window::WindowAllocator`].
 ///
@@ -144,6 +251,30 @@ impl core::ops::DerefMut for DicBuf {
 
 #[cfg(test)]
 mod tests {
+    /// Releasing a buffer, above or below the size that is treated as large,
+    /// touches no other allocation.
+    #[cfg(all(feature = "std", not(miri)))]
+    #[test]
+    fn releasing_a_large_buffer_leaves_its_neighbours() {
+        for len in [0usize, 1, 4096, 8 << 20, (8 << 20) + 1, 17 << 20, 40 << 20] {
+            let filled = |byte: u8| alloc::vec![byte; len];
+            let (before, buf, after) = (filled(1), filled(2), filled(3));
+            // Capacity without length, as a decoder's output buffer has it.
+            let mut reserved = alloc::vec::Vec::<u8>::with_capacity(len);
+            reserved.extend_from_slice(&buf[..len / 3]);
+            super::release_large(buf);
+            super::release_large(reserved);
+            assert!(before.iter().all(|&b| b == 1), "{len}");
+            assert!(after.iter().all(|&b| b == 3), "{len}");
+            assert!(
+                super::zeroed_vec::<u8>(len)
+                    .unwrap()
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        }
+    }
+
     /// A zeroed allocation of every [`super::Zeroable`] type is the length
     /// asked for, all zero and writable to its last element, at odd lengths
     /// and across a page; an empty one is empty, and one the allocator

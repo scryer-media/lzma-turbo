@@ -29,6 +29,108 @@ fn refuse_over_ceiling(window: &WindowBacking, size: usize) -> io::Result<()> {
     }
 }
 
+/// The buffers of a finished [`LzmaReader`] or [`Lzma2Reader`], for the next
+/// one.
+///
+/// A reader allocates a dictionary, a probability table and a 64 KiB input
+/// buffer. A caller decoding many short streams, as a container of small
+/// members is, can hand them from one reader to the next instead:
+///
+/// ```
+/// use std::io::Read;
+/// use lzma_turbo::{Lzma2Reader, ReaderMemory};
+///
+/// // Two raw LZMA2 streams of one stored chunk each.
+/// let streams: [&[u8]; 2] = [&[1, 0, 1, b'h', b'i', 0], &[1, 0, 1, b'y', b'o', 0]];
+/// let mut memory = ReaderMemory::default();
+/// let mut out = String::new();
+/// for stream in streams {
+///     let mut reader = Lzma2Reader::with_memory(stream, 0, u64::MAX, memory)?;
+///     reader.read_to_string(&mut out)?;
+///     memory = reader.into_memory();
+/// }
+/// assert_eq!(out, "hiyo");
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// Either kind of reader takes what either kind left, whatever its
+/// properties were and however its decode ended. The output and the errors
+/// are those of a reader with new buffers: nothing an earlier stream left in
+/// them can be read through a later one. The bytes do stay in memory until
+/// they are overwritten or this is dropped.
+#[derive(Default)]
+pub struct ReaderMemory {
+    dic: Vec<u8>,
+    probs: Vec<u16>,
+    input: Box<[u8]>,
+}
+
+impl core::fmt::Debug for ReaderMemory {
+    // The sizes, not the bytes an earlier stream decoded to.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReaderMemory")
+            .field("capacity_bytes", &self.capacity_bytes())
+            .finish()
+    }
+}
+
+impl ReaderMemory {
+    /// The bytes allocated here: zero for a new one.
+    #[must_use]
+    pub fn capacity_bytes(&self) -> u64 {
+        self.dic.capacity() as u64
+            + (self.probs.capacity() * size_of::<u16>()) as u64
+            + self.input.len() as u64
+    }
+
+    /// Releases what a stream of `props` cannot use, then, the dictionary
+    /// first, what it would use but that is larger than it needs, until the
+    /// buffers it will decode with are within `memory_limit`.
+    ///
+    /// The limit is held against the capacities kept and not the lengths
+    /// the stream needs. A stream whose own needs pass it is refused with
+    /// the error a reader with new buffers gives.
+    fn fit(mut self, props: LzmaProps, memory_limit: u64) -> io::Result<Self> {
+        let required = memory_required(props);
+        if required > memory_limit {
+            return Err(to_io(Error::memory_limit(required, memory_limit)));
+        }
+        let (dic, probs) = (props.dic_buf_size(), num_probs(props));
+        if self.dic.len() < dic {
+            self.dic = Vec::new();
+        }
+        if self.probs.len() < probs {
+            self.probs = Vec::new();
+        }
+        if self.input.len() != IN_BUF_SIZE {
+            self.input = Box::default();
+        }
+        // What the reader will hold: each buffer kept, or the new one.
+        let will_hold = |m: &Self| {
+            m.dic.capacity().max(dic) as u64
+                + (m.probs.capacity().max(probs) * size_of::<u16>()) as u64
+                + IN_BUF_SIZE as u64
+        };
+        if will_hold(&self) > memory_limit && self.dic.capacity() > dic {
+            self.dic = Vec::new();
+        }
+        if will_hold(&self) > memory_limit {
+            self.probs = Vec::new();
+        }
+        Ok(self)
+    }
+}
+
+/// The probabilities a stream of `props` needs room for.
+fn num_probs(props: LzmaProps) -> usize {
+    crate::lzma::consts::lzma_props_get_num_probs(props.lc(), props.lp())
+}
+
+/// The bytes a reader of a stream of `props` allocates.
+fn memory_required(props: LzmaProps) -> u64 {
+    props.dic_buf_size() as u64 + (num_probs(props) * size_of::<u16>()) as u64 + IN_BUF_SIZE as u64
+}
+
 struct Source<R> {
     inner: R,
     buf: Box<[u8]>,
@@ -39,9 +141,20 @@ struct Source<R> {
 
 impl<R: Read> Source<R> {
     fn new(inner: R) -> Self {
+        Self::with_buf(inner, Box::default())
+    }
+
+    /// Reads into `buf` if it is an input buffer, and into a new one if not.
+    /// Its contents are never looked at: `len` says what has been read.
+    fn with_buf(inner: R, buf: Box<[u8]>) -> Self {
+        let buf = if buf.len() == IN_BUF_SIZE {
+            buf
+        } else {
+            vec![0u8; IN_BUF_SIZE].into_boxed_slice()
+        };
         Source {
             inner,
-            buf: vec![0u8; IN_BUF_SIZE].into_boxed_slice(),
+            buf,
             pos: 0,
             len: 0,
             eof: false,
@@ -83,10 +196,7 @@ impl<R: Read> LzmaReader<R> {
     /// Bytes requested for the rounded dictionary, probability table and input
     /// buffer. Allocator bookkeeping and caller-owned memory are excluded.
     pub fn memory_required(props: LzmaProps) -> u64 {
-        props.dic_buf_size() as u64
-            + (crate::lzma::consts::lzma_props_get_num_probs(props.lc(), props.lp())
-                * std::mem::size_of::<u16>()) as u64
-            + IN_BUF_SIZE as u64
+        memory_required(props)
     }
 
     /// Checks the budget, counting the dictionary only when it is in RAM,
@@ -217,6 +327,47 @@ impl<R: Read> LzmaReader<R> {
         window: WindowBacking,
     ) -> io::Result<Self> {
         Self::with_props_in(inner, props, uncompressed_size, memory_limit, Some(&window))
+    }
+
+    /// As [`Self::with_props_and_memory_limit`], on the buffers of a reader
+    /// that has finished.
+    ///
+    /// A buffer too small for this stream is released and replaced.
+    /// `memory_limit` is held against the buffers as they are: one larger
+    /// than this stream needs is kept while they fit together, and released
+    /// for one the size it needs when they do not.
+    ///
+    /// # Errors
+    /// As [`Self::with_props_and_memory_limit`]. The buffers are released on
+    /// an error.
+    pub fn with_props_and_memory(
+        inner: R,
+        props: LzmaProps,
+        uncompressed_size: Option<u64>,
+        memory_limit: u64,
+        memory: ReaderMemory,
+    ) -> io::Result<Self> {
+        let ReaderMemory { dic, probs, input } = memory.fit(props, memory_limit)?;
+        Ok(LzmaReader {
+            dec: LzmaDecoder::with_used_buffers(props, dic, probs).map_err(to_io)?,
+            src: Source::with_buf(inner, input),
+            remaining: uncompressed_size,
+            size_reached: uncompressed_size == Some(0),
+            done: false,
+        })
+    }
+
+    /// Ends the decode, wherever it stands, and hands back its buffers for
+    /// the next reader. The source is dropped. A dictionary from a
+    /// [`WindowBacking`] goes back to its allocator instead.
+    #[must_use]
+    pub fn into_memory(self) -> ReaderMemory {
+        let (dic, probs) = self.dec.into_buffers();
+        ReaderMemory {
+            dic,
+            probs,
+            input: self.src.buf,
+        }
     }
 
     fn with_props_in(
@@ -405,6 +556,44 @@ impl<R: Read> Lzma2Reader<R> {
         window: WindowBacking,
     ) -> io::Result<Self> {
         Self::open(inner, dict_prop, memory_limit, Some(&window))
+    }
+
+    /// As [`Self::with_memory_limit`], on the buffers of a reader that has
+    /// finished.
+    ///
+    /// A buffer too small for this stream is released and replaced.
+    /// `memory_limit` is held against the buffers as they are: one larger
+    /// than this stream needs is kept while they fit together, and released
+    /// for one the size it needs when they do not.
+    ///
+    /// # Errors
+    /// As [`Self::with_memory_limit`]. The buffers are released on an error.
+    pub fn with_memory(
+        inner: R,
+        dict_prop: u8,
+        memory_limit: u64,
+        memory: ReaderMemory,
+    ) -> io::Result<Self> {
+        let props = Lzma2Decoder::capped_props(dict_prop, u32::MAX).map_err(to_io)?;
+        let ReaderMemory { dic, probs, input } = memory.fit(props, memory_limit)?;
+        Ok(Lzma2Reader {
+            dec: Lzma2Decoder::with_used_buffers(props, dic, probs).map_err(to_io)?,
+            src: Source::with_buf(inner, input),
+            done: false,
+        })
+    }
+
+    /// Ends the decode, wherever it stands, and hands back its buffers for
+    /// the next reader. The source is dropped. A dictionary from a
+    /// [`WindowBacking`] goes back to its allocator instead.
+    #[must_use]
+    pub fn into_memory(self) -> ReaderMemory {
+        let (dic, probs) = self.dec.into_buffers();
+        ReaderMemory {
+            dic,
+            probs,
+            input: self.src.buf,
+        }
     }
 
     fn open(
@@ -842,5 +1031,200 @@ mod limit_tests {
         assert_eq!(actual, expected);
         assert!(!actual.is_empty());
         assert!(LzmaReader::with_memory_limit(bytes.as_slice(), 0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+
+    /// A stream of every kind the readers meet, read to its end or its error.
+    #[derive(Clone, Copy)]
+    enum Stream<'a> {
+        Lzma2(u8, &'a [u8]),
+        Lzma(LzmaProps, Option<u64>, &'a [u8]),
+    }
+
+    type Outcome = (Vec<usize>, Vec<u8>, Option<(io::ErrorKind, String)>);
+
+    /// Reads in a fixed step, keeping where each read was cut.
+    fn outcome(reader: &mut dyn Read) -> Outcome {
+        let mut cuts = Vec::new();
+        let mut out = Vec::new();
+        // Short, so that what was decoded before an error is seen.
+        let mut buf = vec![0u8; 13];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => return (cuts, out, None),
+                Ok(n) => {
+                    cuts.push(n);
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(e) => return (cuts, out, Some((e.kind(), e.to_string()))),
+            }
+        }
+    }
+
+    impl Stream<'_> {
+        fn fresh(self) -> Outcome {
+            match self {
+                Stream::Lzma2(prop, data) => {
+                    outcome(&mut Lzma2Reader::with_memory_limit(data, prop, u64::MAX).unwrap())
+                }
+                Stream::Lzma(props, size, data) => {
+                    outcome(&mut LzmaReader::with_props(data, props, size).unwrap())
+                }
+            }
+        }
+
+        fn required(self) -> u64 {
+            match self {
+                Stream::Lzma2(prop, _) => Lzma2Reader::<&[u8]>::memory_required(prop).unwrap(),
+                Stream::Lzma(props, ..) => LzmaReader::<&[u8]>::memory_required(props),
+            }
+        }
+
+        fn reused(self, limit: u64, memory: ReaderMemory) -> io::Result<(Outcome, ReaderMemory)> {
+            Ok(match self {
+                Stream::Lzma2(prop, data) => {
+                    let mut r = Lzma2Reader::with_memory(data, prop, limit, memory)?;
+                    (outcome(&mut r), r.into_memory())
+                }
+                Stream::Lzma(props, size, data) => {
+                    let mut r =
+                        LzmaReader::with_props_and_memory(data, props, size, limit, memory)?;
+                    (outcome(&mut r), r.into_memory())
+                }
+            })
+        }
+    }
+
+    /// Memory in which every byte an earlier stream could have left is set.
+    fn dirty(dic: usize, probs: usize) -> ReaderMemory {
+        ReaderMemory {
+            dic: vec![0xA5; dic],
+            probs: vec![0xFFFF; probs],
+            input: vec![0xA5; IN_BUF_SIZE].into_boxed_slice(),
+        }
+    }
+
+    const LZMA: &[u8] = include_bytes!("../tests/data/text.lc4pb1.lzma");
+
+    fn lzma(data: &[u8]) -> Stream<'_> {
+        let header = LzmaAloneHeader::parse(data[..13].try_into().unwrap()).unwrap();
+        Stream::Lzma(header.props, header.uncompressed_size, &data[13..])
+    }
+
+    /// Stored chunks, then an LZMA chunk that names no properties, which a
+    /// stream may not hold before one that does.
+    const NO_PROPS: &[u8] = &[
+        1, 0, 1, b'h', b'i', 0x80, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    /// A match at a distance no byte has been written at: a stream that
+    /// reads what an earlier one left if the distance is not checked against
+    /// what this one has produced.
+    #[test]
+    fn what_an_earlier_stream_left_is_never_read() {
+        // Garbage payloads: most of them decode some literals and then ask
+        // for a match further back than the output goes.
+        let props = LzmaProps::new(3, 0, 2, 1 << 16).unwrap();
+        let mut seed = 0x9E37_79B9u32;
+        let mut decoded_then_refused = 0;
+        for _ in 0..64 {
+            let mut data = vec![0u8; 512];
+            for b in &mut data[1..] {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *b = (seed >> 24) as u8;
+            }
+            // Below the code a first rep match would need.
+            data[1] &= 0x7F;
+            let stream = Stream::Lzma(props, None, &data);
+            let clean = ReaderMemory {
+                dic: vec![0; 1 << 17],
+                ..dirty(0, 20_000)
+            };
+            let (from_zeroes, _) = stream.reused(u64::MAX, clean).unwrap();
+            let (from_dirt, _) = stream.reused(u64::MAX, dirty(1 << 17, 20_000)).unwrap();
+            assert_eq!(from_zeroes, from_dirt);
+            assert_eq!(from_zeroes, stream.fresh());
+            decoded_then_refused += usize::from(!from_dirt.1.is_empty() && from_dirt.2.is_some());
+        }
+        assert!(
+            decoded_then_refused > 0,
+            "no stream got past its first read"
+        );
+    }
+
+    #[test]
+    fn reused_memory_gives_what_new_memory_gives() {
+        let stored: &[u8] = &[1, 0, 4, 1, 2, 3, 4, 5, 2, 0, 1, 6, 7, 0];
+        let mut damaged = LZMA.to_vec();
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 0x55;
+        let streams = [
+            lzma(LZMA),
+            Stream::Lzma2(0, stored),
+            Stream::Lzma2(16, stored),
+            lzma(&LZMA[..LZMA.len() - 7]),
+            Stream::Lzma2(0, &stored[..stored.len() - 1]),
+            lzma(&damaged),
+            Stream::Lzma2(3, NO_PROPS),
+            Stream::Lzma2(0, &[3, 0, 0]),
+            lzma(LZMA),
+            Stream::Lzma2(1, &[0]),
+        ];
+        // Each stream on what every other kind of stream left.
+        let mut memory = ReaderMemory::default();
+        for first in streams {
+            for second in streams {
+                let (_, left) = first.reused(u64::MAX, memory).unwrap();
+                let (got, left) = second.reused(u64::MAX, left).unwrap();
+                assert_eq!(got, second.fresh());
+                memory = left;
+            }
+        }
+    }
+
+    #[test]
+    fn a_reader_that_fits_allocates_nothing() {
+        let stream = lzma(LZMA);
+        let (_, memory) = stream.reused(u64::MAX, ReaderMemory::default()).unwrap();
+        assert_eq!(memory.capacity_bytes(), stream.required());
+        let at = |m: &ReaderMemory| (m.dic.as_ptr(), m.probs.as_ptr(), m.input.as_ptr());
+        let before = at(&memory);
+        let (_, memory) = Stream::Lzma2(0, &[0]).reused(u64::MAX, memory).unwrap();
+        assert_eq!(at(&memory), before, "a smaller stream replaced a buffer");
+        let (_, memory) = stream.reused(u64::MAX, memory).unwrap();
+        assert_eq!(at(&memory), before, "the same stream replaced a buffer");
+    }
+
+    #[test]
+    fn the_limit_is_held_against_what_is_kept() {
+        let small = Stream::Lzma2(0, &[1, 0, 0, 7, 0]);
+        let required = small.required();
+        // More dictionary than the stream needs, over and then within the
+        // limit; then a larger probability table.
+        let big = || dirty(1 << 20, 14_272);
+        let (_, m) = small.reused(required, big()).unwrap();
+        assert_eq!(m.capacity_bytes(), required);
+        let (_, m) = small.reused(u64::MAX, big()).unwrap();
+        assert_eq!(m.dic.len(), 1 << 20);
+        let (_, m) = small.reused(required, dirty(1 << 12, 1 << 20)).unwrap();
+        assert_eq!(m.capacity_bytes(), required);
+        let (_, m) = small.reused(required, dirty(1 << 20, 1 << 20)).unwrap();
+        assert_eq!(m.capacity_bytes(), required);
+
+        // Refused, with the error new memory is refused with, when the
+        // stream itself needs more.
+        let kept = small.reused(required - 1, big()).err().unwrap();
+        let new = Lzma2Reader::with_memory_limit(&[0][..], 0, required - 1)
+            .err()
+            .unwrap();
+        assert_eq!(
+            (kept.kind(), kept.to_string()),
+            (new.kind(), new.to_string())
+        );
+        assert!(Lzma2Reader::with_memory(&[0][..], 41, u64::MAX, big()).is_err());
     }
 }

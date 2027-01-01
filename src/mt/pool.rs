@@ -27,6 +27,7 @@ use crate::buffer::DicBuf;
 use crate::error::{Error, FinishMode};
 use crate::lzma2::Lzma2Decoder;
 use crate::mt::segq::Seg;
+use crate::mt::source::RunRead;
 
 #[cfg(feature = "crc")]
 use crate::mt::checksum::{BlockChecks, ChecksumPlan, Segmenter};
@@ -41,8 +42,11 @@ pub(crate) struct Job {
     pub(crate) unpacked_len: usize,
     /// The run's compressed bytes, exactly: the next run's control byte is
     /// not included. They are references to the pieces of input the run spans,
-    /// not a copy of them, so dispatching a run moves no bytes.
+    /// not a copy of them, so dispatching a run moves no bytes. Empty when
+    /// the worker reads the run itself.
     pub(crate) packed: Vec<Seg>,
+    /// Where the worker reads the run from, when it was not handed over.
+    pub(crate) read: Option<RunRead>,
     /// A buffer to decode into, recycled from a previous block: owned, or a
     /// window lent for an earlier run.
     pub(crate) out: DicBuf,
@@ -73,6 +77,9 @@ pub(crate) struct Done {
     /// The job's references to its input, returned so that the last of them
     /// is dropped where the queue can see it and give the memory back.
     pub(crate) packed: Vec<Seg>,
+    /// The job's reader, returned for its buffer and for the source's own
+    /// error when `res` is [`Error::Read`].
+    pub(crate) read: Option<RunRead>,
     /// What the dispatcher charged for the job, echoed back unchanged.
     pub(crate) held: u64,
     /// The allocator's own error, when `res` is [`Error::WindowAlloc`].
@@ -271,6 +278,7 @@ fn worker(
                 res: Err(Error::Cancelled),
                 out: job.out,
                 packed: job.packed,
+                read: job.read,
                 held: job.held,
                 window_err: None,
                 #[cfg(feature = "crc")]
@@ -309,6 +317,7 @@ fn worker(
                             res: Err(e),
                             out: job.out,
                             packed: job.packed,
+                            read: job.read,
                             held: job.held,
                             window_err: None,
                             #[cfg(feature = "crc")]
@@ -346,6 +355,7 @@ fn worker(
                 res,
                 out,
                 packed: job.packed,
+                read: job.read,
                 held: job.held,
                 window_err,
                 #[cfg(feature = "crc")]
@@ -399,6 +409,25 @@ fn decode_run(
         out.resize(want, 0u8);
     }
     dec.set_block_buf(core::mem::take(&mut job.out), want)?;
+
+    // Read here a piece at a time, when the run was not handed over: only the
+    // piece being decoded is held.
+    if let Some(read) = job.read.as_mut() {
+        while let Some((bytes, last)) = read.next()? {
+            let finish = if last {
+                FinishMode::End
+            } else {
+                FinishMode::Any
+            };
+            if dec.decode_block(want, bytes, finish)?.0 != bytes.len() {
+                return Err(Error::CorruptData);
+            }
+        }
+        if dec.dic_pos() != want {
+            return Err(Error::CorruptData);
+        }
+        return Ok(());
+    }
 
     // The run arrives as the pieces of input it spans, and it is decoded a
     // piece at a time. The block decoder keeps its state between calls, so
@@ -494,6 +523,7 @@ mod tests {
             out_offset: 0,
             unpacked_len: 0,
             packed: alloc::vec::Vec::new(),
+            read: None,
             out: crate::buffer::DicBuf::default(),
             window: None,
             held: 0,
@@ -517,6 +547,7 @@ mod tests {
             out_offset: 0,
             unpacked_len: usize::MAX,
             packed: alloc::vec::Vec::new(),
+            read: None,
             out: crate::buffer::DicBuf::Owned(out),
             window: None,
             held: 0,

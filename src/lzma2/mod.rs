@@ -158,6 +158,28 @@ impl Lzma2Decoder {
         Ok(p)
     }
 
+    /// As [`Lzma2Decoder::new_capped`] for `prop` from
+    /// [`Lzma2Decoder::capped_props`], on another decoder's buffers.
+    #[cfg(feature = "std")]
+    pub(crate) fn with_used_buffers(
+        prop: LzmaProps,
+        dic: alloc::vec::Vec<u8>,
+        probs: alloc::vec::Vec<u16>,
+    ) -> Result<Self, Error> {
+        let mut p = Lzma2Decoder {
+            frame: Lzma2Frame::new(),
+            decoder: LzmaDec::with_used_buffers(prop, dic, probs)?,
+        };
+        p.reset();
+        Ok(p)
+    }
+
+    /// The buffers, for [`Lzma2Decoder::with_used_buffers`].
+    #[cfg(feature = "std")]
+    pub(crate) fn into_buffers(self) -> (alloc::vec::Vec<u8>, alloc::vec::Vec<u16>) {
+        self.decoder.into_buffers()
+    }
+
     /// Same as [`Lzma2Decoder::new`], but always runs the portable decode
     /// loop. See [`crate::LzmaDecoder::new_portable`].
     ///

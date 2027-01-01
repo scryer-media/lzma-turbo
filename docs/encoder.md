@@ -244,6 +244,17 @@ stream runs out, and `expectedDataSize` sizes the match finder's hash table.
 Tell the encoder the real length with `set_data_size` and the two agree, which
 is what `encode_to_vec` does.
 
+### Blocks read by position
+
+`Lzma2Encoder::encode_at` has no counterpart in the C. `MtCoder`'s stream input
+must be read in order, so each thread copies its whole block before it gives
+the read token up. A source that can be read at any offset needs no such copy:
+the token hands out block ranges, and each thread reads its own range through
+the match finder's sliding window while it compresses. The block's length is
+announced to the finder as `LzmaEnc_MemPrepare` announces it, so the bytes are
+`encode_to_vec`'s. `Lzma2Encoder::mem_usage_per_thread_at` counts the window in
+place of the block.
+
 ## How the port is proved
 
 **Bit-exact parity, `tests/lzma_parity.rs` and `tests/lzma2_encoder.rs`.**

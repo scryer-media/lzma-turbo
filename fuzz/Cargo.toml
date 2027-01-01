@@ -62,6 +62,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "decode_reused"
+path = "fuzz_targets/decode_reused.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "decode_window"
 path = "fuzz_targets/decode_window.rs"
 test = false
