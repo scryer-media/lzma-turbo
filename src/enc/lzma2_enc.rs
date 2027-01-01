@@ -1168,6 +1168,10 @@ impl Lzma2Encoder {
             // C: a solid block is one block, so it is one thread.
             return 1;
         }
+        #[cfg(feature = "std")]
+        if !crate::mt::can_start_threads() {
+            return 1;
+        }
         let mut t = self.split_threads().1;
         if self.mem_limit != u64::MAX {
             let per = self.block_thread_mem(input).max(1);
@@ -2572,6 +2576,27 @@ mod tests {
                 .collect();
             let (prop, packed) = encode_lzma2(&src, &props).unwrap();
             for chunk in [31, 32, 33, 47, 48, 49, 273, 4096] {
+                let mut reader = crate::Lzma2Reader::new(packed.as_slice(), prop).unwrap();
+                let mut actual = vec![0; src.len()];
+                for part in actual.chunks_mut(chunk) {
+                    std::io::Read::read_exact(&mut reader, part).unwrap();
+                }
+                assert_eq!(actual, src, "distance {distance}, chunk {chunk}");
+            }
+        }
+    }
+
+    /// Distances within a word of the dictionary's size, where a wrapped
+    /// source and its copy share the last bytes of the window.
+    #[test]
+    fn match_distances_near_the_dictionary_size_cross_its_end() {
+        let props = LzmaEncProps::new().with_dict_size(4096).with_num_threads(1);
+        for distance in 4084..=4096 {
+            let period = pseudo_random(distance);
+            let src: Vec<u8> = period.iter().copied().cycle().take(5 * distance).collect();
+            let (prop, packed) = encode_lzma2(&src, &props).unwrap();
+            assert!(packed.len() < 2 * distance, "distance {distance} matched");
+            for chunk in [7, 273, 4093, 8192] {
                 let mut reader = crate::Lzma2Reader::new(packed.as_slice(), prop).unwrap();
                 let mut actual = vec![0; src.len()];
                 for part in actual.chunks_mut(chunk) {

@@ -195,7 +195,7 @@ impl<R: Read + Seek> XzParallelReader<R> {
         // A block no slice on this target can hold is never held: the
         // decode runs on one thread, in the blocks' dictionaries.
         let holdable = isize::try_from(largest_out).is_ok();
-        let threads = if holdable {
+        let threads = if holdable && crate::mt::can_start_threads() {
             want.min(affordable).min(blocks.len()).max(1)
         } else {
             1

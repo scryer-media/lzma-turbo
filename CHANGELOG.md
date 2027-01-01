@@ -58,6 +58,22 @@ back the source's own error.
 `encode_xz` and `encode_xz_mt` compress unfiltered blocks from the caller's
 slice instead of copying each one first. The output is unchanged.
 
+On WebAssembly, a guest that cannot start a thread now runs the threaded
+encoders and decoders on the calling thread, with the same data. Asking
+for threads there panicked in the encoders, and `XzParallelReader`,
+`XzAdaptiveDecoder` and `Lzma2ParallelReader` refused valid streams.
+
+The WebAssembly decoder copies matches of eight bytes or more a word at a
+time, and the encoder takes distance slots from a leading-zero count
+instead of a 16 KiB table. Without SIMD128, the binary-tree match finder
+also compares matches with the bounded word reads the SIMD128 build uses.
+Without SIMD128, `.xz` decodes took 18.75 to 17.98 ms for 2.8 MB of text
+(7/7 pairs) and 5.71 to 4.78 ms for 2 MB of short repeats (7/7). Level 5
+encodes of a repeating 64 KiB block took 124 to 117 ms (15/15 pairs), and
+the same text took 6.5% fewer instructions in wasmtime 47. With SIMD128,
+decoding the text took 18.69 to 17.53 ms (9/11) and encoding was unchanged.
+Times are from Node 26 on M5 Max. The encoded bytes are unchanged.
+
 ## 0.12.6 - 2026-12-26
 
 Use crc-turbo 2 for CRC-32 and CRC-64/XZ, including its vector path for long

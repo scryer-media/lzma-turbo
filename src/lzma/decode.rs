@@ -180,6 +180,54 @@ macro_rules! rev_bit_last {
     }};
 }
 
+/// Copies a match of `len` bytes from `dist` bytes before `dest` a word at a
+/// time, for wasm32, where the byte loop stays a byte loop. It writes the
+/// `len` bytes and no more.
+///
+/// # Safety
+///
+/// `dist` is not zero, `len` is at least eight, and the `dist` bytes before
+/// `dest` and the `len` from it are in one allocation the caller may write.
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(always)]
+unsafe fn copy_match(mut dest: *mut u8, mut dist: usize, mut len: usize) {
+    // SAFETY: every store is inside the `len` bytes from `dest`, and every
+    // load is `dist` bytes before a store. `dist` only grows by as many
+    // bytes as were written, so the loads stay at or after the first byte of
+    // the source. Once it is eight or more, a word that is loaded was final
+    // before the word it is stored to, the last one included: that one ends
+    // where the match does and may repeat bytes already copied.
+    unsafe {
+        if dist < 8 {
+            // Write the period out until a whole number of them fills a word,
+            // or the match ends.
+            let wide = dist * 8usize.div_ceil(dist);
+            let first = (wide - dist).min(len);
+            for _ in 0..first {
+                *dest = *dest.sub(dist);
+                dest = dest.add(1);
+            }
+            len -= first;
+            dist = wide;
+            if len < 8 {
+                for _ in 0..len {
+                    *dest = *dest.sub(dist);
+                    dest = dest.add(1);
+                }
+                return;
+            }
+        }
+        let last = dest.add(len - 8);
+        while dest < last {
+            let word = dest.sub(dist).cast::<u64>().read_unaligned();
+            dest.cast::<u64>().write_unaligned(word);
+            dest = dest.add(8);
+        }
+        let word = last.sub(dist).cast::<u64>().read_unaligned();
+        last.cast::<u64>().write_unaligned(word);
+    }
+}
+
 /// Result of one fast-loop call: `Ok` mirrors `SZ_OK`, `Err` mirrors
 /// `SZ_ERROR_DATA`. The advanced input pointer is returned either way, as the
 /// C leaves it in `p->buf`.
@@ -621,6 +669,16 @@ pub(crate) unsafe fn lzma_dec_decode_real(
                                     dic_pos += 16;
                                 }
                             }
+                            #[cfg(target_arch = "wasm32")]
+                            if cur_len >= 8 && dic_pos >= rep0 as usize {
+                                // SAFETY: `cur_len` bytes from `dest` are inside
+                                // the dictionary, capped by `limit` above, and the
+                                // distance check put the `rep0` bytes before them
+                                // in it too: the source did not wrap.
+                                copy_match(dest, rep0 as usize, cur_len);
+                                dic_pos += cur_len;
+                                break 'body;
+                            }
                             let lim = dest.add(cur_len);
                             dic_pos += cur_len;
                             loop {
@@ -671,5 +729,35 @@ pub(crate) unsafe fn lzma_dec_decode_real(
     RealResult {
         buf,
         ok: len < K_MATCH_SPEC_LEN_ERROR_DATA,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    /// The word copy against the byte loop, with the bytes around the match
+    /// checked as well as the match.
+    #[test]
+    fn a_word_match_copy_is_the_byte_copy_and_writes_nothing_else() {
+        let fill: Vec<u8> = (0..400u32).map(|i| (i * 89 + (i >> 3)) as u8).collect();
+        for dist in (1..=40).chain([64, 100]) {
+            for len in (8..=70).chain([271, 272, 273]) {
+                for at in dist..dist + 8 {
+                    let mut want = vec![0u8; at + len + 9];
+                    let n = want.len();
+                    want.copy_from_slice(&fill[..n]);
+                    let mut got = want.clone();
+                    for i in at..at + len {
+                        want[i] = want[i - dist];
+                    }
+                    // SAFETY: `dist` bytes lie before `at` and `len` bytes and
+                    // nine more after it, all in `got`.
+                    unsafe { super::copy_match(got.as_mut_ptr().add(at), dist, len) };
+                    assert_eq!(got, want, "distance {dist}, length {len}, at {at}");
+                }
+            }
+        }
     }
 }

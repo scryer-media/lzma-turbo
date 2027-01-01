@@ -213,6 +213,20 @@ cohort +9-12% at T2-T8, now the shipping `sdk` walk in its shared-cursor form,
   PE and a 444,688-byte ELF tied at 5.3 and 6.2 ms. Dense branches went
   from 12.8 to 12.9 ms. Level 1 creation was within 1% on both binaries.
   Chromium 151 on M5 Max, 17 alternating pairs with sevenz-turbo d102318.
+- **Word scans in the wasm32 hash-chain walk.** Cutting the window once
+  before the walk and comparing matches with words that may straddle the
+  limit, as the binary-tree walk does, added 2.1% instructions to level 3 on
+  text and 1.2% on ARM64 code, and won 1/7 and 2/7 pairs. Testing the four
+  bytes that end at the longest match so far before each comparison added
+  1.8 to 2.4% at levels 1 and 3, with and without SIMD128. Time without
+  SIMD128 was 5.7% lower on text (5/7 pairs) and 3.6% higher on x86-64 code
+  (1/7). One-shot LZMA encodes of about 2.8 MB, instructions from wasmtime
+  47.0.3, time in Node 26.13.1 on M5 Max.
+- **The portable register walk on wasm32.** `bt_kernel`'s pointer-based tree
+  walk, without its prefetch, took 1.6 to 5.1% fewer instructions than the
+  indexed walk and was no faster: +0.1% on text (3/7 pairs) and +4.9% on
+  x86-64 code (1/7) without SIMD128, +4.8% on text (1/7) and +5.0% on a
+  repeating 64 KiB block (0/7) with it. Level 5, same inputs and engines.
 - **A BCJ ARM64 scan.** +1.2-2.3%, below the 2% gate, on a filter that is 4%
   of the lane. Removed. `docs/simd-kernels-report.md:189`.
 - **SIMD `normalize3`.** It already auto-vectorises.

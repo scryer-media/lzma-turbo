@@ -49,6 +49,24 @@ use crate::window::WindowBacking;
 use lzma2::{Lzma2Coder, Lzma2CoderProps};
 use mtdec::{MtDec, ReplayBuf};
 
+/// Whether this program can start a thread. Most WebAssembly guests cannot,
+/// and what a build may call does not say so: `wasm32-wasip1` and
+/// `wasm32-wasip1-threads` look alike to it. So a guest tries once.
+///
+/// Where it is `false`, the threaded encoders and decoders run on the
+/// caller's thread. Neither's output depends on the thread count.
+pub(crate) fn can_start_threads() -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        true
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *STARTED.get_or_init(|| std::thread::Builder::new().spawn(|| {}).is_ok())
+    }
+}
+
 /// C: `props.inBufSize_ST` from `Lzma2DecMtProps_Init`.
 const IN_BUF_SIZE_ST: usize = 1 << 20;
 /// C: `props.outStep_ST`.
@@ -808,7 +826,19 @@ pub struct Lzma2ParallelReader<R: Read + Send + 'static> {
     pos: usize,
     done: bool,
     estimate: u64,
+    /// The decode itself, where there is no thread to run it behind.
+    #[cfg(any(target_family = "wasm", test))]
+    serial: Option<SerialReader<R>>,
     _marker: core::marker::PhantomData<R>,
+}
+
+/// [`Lzma2ParallelReader`] for a guest that cannot start a thread: the
+/// single-threaded decoder on the caller's thread, with its checksums.
+#[cfg(any(target_family = "wasm", test))]
+struct SerialReader<R> {
+    inner: crate::Lzma2Reader<R>,
+    #[cfg(feature = "crc")]
+    seg: Option<Segmenter>,
 }
 
 impl<R: Read + Send + 'static> Lzma2ParallelReader<R> {
@@ -919,11 +949,74 @@ impl<R: Read + Send + 'static> Lzma2ParallelReader<R> {
             .collect()
     }
 
+    /// The reader with no thread behind it. It gives the bytes, the errors
+    /// and the checksums of the single-threaded decoder, and publishes the
+    /// checksums when the stream ends.
+    #[cfg(any(target_family = "wasm", test))]
+    fn build_serial(
+        inner: R,
+        dec: &Lzma2ParallelDecoder,
+        #[cfg(feature = "crc")] plan: &ChecksumPlan,
+    ) -> io::Result<Self> {
+        let inner = match dec.window.clone() {
+            Some(window) => crate::Lzma2Reader::with_window(inner, dec.dict_prop, u64::MAX, window),
+            None => crate::Lzma2Reader::with_memory_limit(inner, dec.dict_prop, u64::MAX),
+        }?;
+        #[cfg(feature = "crc")]
+        let seg = (!plan.is_none()).then(|| Segmenter::new(plan, 0));
+        Ok(Lzma2ParallelReader {
+            rx: sync_channel(0).1,
+            #[cfg(feature = "crc")]
+            checks: seg.is_some().then(ChecksumSink::default),
+            spare_tx: sync_channel(0).0,
+            join: None,
+            cur: Vec::new(),
+            pos: 0,
+            done: false,
+            estimate: dec
+                .memory_estimate()
+                .saturating_add(READER_PIECES * READER_PIECE as u64),
+            serial: Some(SerialReader {
+                inner,
+                #[cfg(feature = "crc")]
+                seg,
+            }),
+            _marker: core::marker::PhantomData,
+        })
+    }
+
+    #[cfg(any(target_family = "wasm", test))]
+    fn read_serial(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let Some(serial) = self.serial.as_mut() else {
+            return Ok(0);
+        };
+        let n = serial.inner.read(out)?;
+        #[cfg(feature = "crc")]
+        if n != 0 {
+            if let Some(seg) = serial.seg.as_mut() {
+                seg.update(&out[..n]);
+            }
+        } else if let Some(checks) = serial.seg.take().map(Segmenter::finish)
+            && checks.len != 0
+            && let Some(Ok(mut sink)) = self.checks.as_ref().map(|s| s.lock())
+        {
+            sink.push(checks);
+        }
+        Ok(n)
+    }
+
     fn build(
         inner: R,
         dec: Lzma2ParallelDecoder,
         #[cfg(feature = "crc")] plan: &ChecksumPlan,
     ) -> io::Result<Self> {
+        #[cfg(target_family = "wasm")]
+        if !can_start_threads() {
+            #[cfg(feature = "crc")]
+            return Self::build_serial(inner, &dec, plan);
+            #[cfg(not(feature = "crc"))]
+            return Self::build_serial(inner, &dec);
+        }
         // One block in flight on the channel, plus the one the reader holds:
         // the same bound the ring itself uses, one unit of lookahead.
         let (tx, rx) = sync_channel::<Block>(1);
@@ -972,6 +1065,8 @@ impl<R: Read + Send + 'static> Lzma2ParallelReader<R> {
             pos: 0,
             done: false,
             estimate,
+            #[cfg(any(target_family = "wasm", test))]
+            serial: None,
             _marker: core::marker::PhantomData,
         })
     }
@@ -981,6 +1076,10 @@ impl<R: Read + Send + 'static> Read for Lzma2ParallelReader<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
+        }
+        #[cfg(any(target_family = "wasm", test))]
+        if self.serial.is_some() {
+            return self.read_serial(out);
         }
         while self.pos == self.cur.len() {
             if self.done {
@@ -1140,6 +1239,68 @@ mod tests {
         }
         stream.push(0);
         (stream, plain)
+    }
+
+    /// What a guest without threads reads is what the threads give: the
+    /// bytes, the checksums and the end, at any size of read.
+    #[test]
+    fn the_reader_without_a_thread_reads_the_same() {
+        fn collect<R: Read + Send + 'static>(
+            mut reader: Lzma2ParallelReader<R>,
+            step: usize,
+        ) -> io::Result<(Vec<u8>, Lzma2ParallelReader<R>)> {
+            let mut out = Vec::new();
+            let mut buf = vec![0; step];
+            loop {
+                match reader.read(&mut buf)? {
+                    0 => return Ok((out, reader)),
+                    n => out.extend_from_slice(&buf[..n]),
+                }
+            }
+        }
+        let (stream, plain) = stored_runs();
+        let opts = Lzma2MtOptions {
+            threads: 2,
+            memory_limit: 64 << 20,
+        };
+        #[cfg(feature = "crc")]
+        let plan =
+            ChecksumPlan::new(checksum::Checksum::Crc32).with_split_points([1, 70_000, 1 << 20]);
+        let serial = |stream: &[u8]| {
+            let dec = Lzma2ParallelDecoder::new(0, &opts).unwrap();
+            let src = io::Cursor::new(stream.to_vec());
+            #[cfg(feature = "crc")]
+            return Lzma2ParallelReader::build_serial(src, &dec, &plan).unwrap();
+            #[cfg(not(feature = "crc"))]
+            return Lzma2ParallelReader::build_serial(src, &dec).unwrap();
+        };
+        for step in [1 << 10, 65_537, 1 << 22] {
+            let (out, mut reader) = collect(serial(&stream), step).unwrap();
+            assert!(out == plain, "{step} bytes a read");
+            assert_eq!(reader.read(&mut [0; 9]).unwrap(), 0);
+            #[cfg(feature = "crc")]
+            {
+                let checks = reader.take_checks();
+                assert_eq!(checks.len(), 1);
+                let (_, tail) =
+                    Lzma2ParallelDecoder::new(0, &Lzma2MtOptions { threads: 1, ..opts })
+                        .unwrap()
+                        .decode_checksummed(&stream[..], io::sink(), &plan)
+                        .unwrap();
+                assert_eq!(checks[0].segments, tail[0].segments);
+                assert!(reader.take_checks().is_empty());
+            }
+        }
+        let cut = &stream[..stream.len() - 1];
+        let threaded = collect(
+            Lzma2ParallelReader::new(io::Cursor::new(cut.to_vec()), 0, &opts).unwrap(),
+            4096,
+        );
+        let serial = collect(serial(cut), 4096);
+        assert_eq!(
+            serial.err().map(|e| e.kind()),
+            threaded.err().map(|e| e.kind())
+        );
     }
 
     #[test]

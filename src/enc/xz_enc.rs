@@ -561,7 +561,7 @@ impl XzEncoder {
     /// copying a batch into an aggregate output allocation.
     fn block_ready_to(&mut self, out: &mut impl super::stream::SeqOutStream) -> Result<(), Error> {
         #[cfg(feature = "std")]
-        if self.threads > 1 {
+        if self.batches() {
             if self.queue_pending()? {
                 self.flush_queue_to(out)?;
             }
@@ -578,7 +578,7 @@ impl XzEncoder {
     /// it for the next parallel batch.
     fn block_ready(&mut self) -> Result<(), Error> {
         #[cfg(feature = "std")]
-        if self.threads > 1 {
+        if self.batches() {
             if self.queue_pending()? {
                 self.flush_queue()?;
             }
@@ -586,6 +586,12 @@ impl XzEncoder {
             return Ok(());
         }
         self.emit_block()
+    }
+
+    /// Whether blocks are queued and compressed in parallel batches.
+    #[cfg(feature = "std")]
+    fn batches(&self) -> bool {
+        self.threads > 1 && crate::mt::can_start_threads()
     }
 
     /// Queues [`XzEncoder::pending`] for the next parallel batch; `true` once
@@ -866,7 +872,7 @@ impl XzEncoder {
         let (check, dict_prop, block_size) = (self.check, self.dict_prop, self.block_size);
         let block_at = |at: u64| AtInput::new(source, offset + at, block_size.min(len - at));
         let mut at = 0;
-        if self.threads == 1 || len <= block_size {
+        if !self.batches() || len <= block_size {
             let mut packed = Vec::new();
             while at < len {
                 let input = block_at(at);
@@ -905,7 +911,7 @@ impl XzEncoder {
         let (check, dict_prop) = (self.check, self.dict_prop);
         let block_size = usize::try_from(self.block_size).unwrap_or(usize::MAX);
         #[cfg(feature = "std")]
-        if self.threads > 1 && src.len() > block_size {
+        if self.batches() && src.len() > block_size {
             for batch in src.chunks(block_size.saturating_mul(self.threads)) {
                 let done = self
                     .compress_batch(batch.chunks(block_size).collect(), |enc, data, packed| {

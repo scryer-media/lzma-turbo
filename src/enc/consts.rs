@@ -31,12 +31,12 @@ pub(crate) const REP_LEN_COUNT: i32 = 64;
 /// `g_FastPos` is sized from this constant and the slot it returns must not
 /// depend on the host, so the 64-bit value is used on every target that
 /// builds the table. That costs 2 KiB of table on a 32-bit target and makes
-/// the output identical on both. ARM and ARM64 do not build it: like the C
-/// there, they take the slot from a leading-zero count, and only the tests
-/// build the table on them, to check the two agree.
+/// the output identical on both. ARM, ARM64 and wasm32 do not build it: like
+/// the C on ARM, they take the slot from a leading-zero count, and only the
+/// tests build the table on them, to check the two agree.
 #[cfg(any(
     all(test, feature = "std"),
-    not(any(target_arch = "arm", target_arch = "aarch64"))
+    not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "wasm32"))
 ))]
 pub(crate) const K_NUM_LOG_BITS: usize = 11 + 3;
 

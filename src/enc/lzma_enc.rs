@@ -8,7 +8,10 @@
 //! The threaded and inline match finders live in `lz_find_mt`.
 //! Not ported: `LzmaEnc_Encode`'s progress callback.
 
-#[cfg(any(not(any(target_arch = "arm", target_arch = "aarch64")), test))]
+#[cfg(any(
+    not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "wasm32")),
+    test
+))]
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -290,7 +293,7 @@ pub(crate) struct LzmaEnc {
     rep_len_probs: LenEnc,
 
     /// C: `p->g_FastPos`, on the heap because it is 16 KiB.
-    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "wasm32")))]
     g_fast_pos: Vec<u8>,
 
     len_enc: LenPriceEnc,
@@ -354,7 +357,11 @@ impl LzmaEnc {
             pos_encoders: [0; K_NUM_FULL_DISTANCES],
             len_probs: LenEnc::new(),
             rep_len_probs: LenEnc::new(),
-            #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+            #[cfg(not(any(
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "wasm32"
+            )))]
             g_fast_pos: fast_pos_init(),
             len_enc: LenPriceEnc::new(),
             rep_len_enc: LenPriceEnc::new(),
@@ -463,19 +470,19 @@ impl LzmaEnc {
     }
 
     // -----------------------------------------------------------------------
-    // Position slots. C: `GetPosSlot*`; ARM selects `LZMA_LOG_BSR`.
+    // Position slots. C: `GetPosSlot*`; ARM and wasm32 select `LZMA_LOG_BSR`.
     // -----------------------------------------------------------------------
 
     /// C: `GetPosSlot1(pos)`.
     #[inline]
-    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "wasm32")))]
     fn get_pos_slot1(&self, pos: u32) -> u32 {
         u32::from(self.g_fast_pos[pos as usize])
     }
 
     /// C: `GetPosSlot2(pos, res)`, i.e. `BSR2_RET`.
     #[inline]
-    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "wasm32")))]
     fn get_pos_slot2(&self, pos: u32) -> u32 {
         let zz = if pos < (1 << (K_NUM_LOG_BITS + 6)) {
             6
@@ -487,7 +494,7 @@ impl LzmaEnc {
 
     /// C: `GetPosSlot(pos, res)`.
     #[inline]
-    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "wasm32")))]
     fn get_pos_slot(&self, pos: u32) -> u32 {
         if (pos as usize) < K_NUM_FULL_DISTANCES {
             u32::from(self.g_fast_pos[(pos as usize) & (K_NUM_FULL_DISTANCES - 1)])
@@ -497,21 +504,21 @@ impl LzmaEnc {
     }
 
     /// C: `GetPosSlot1` with `LZMA_LOG_BSR`.
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64", target_arch = "wasm32"))]
     #[inline]
     fn get_pos_slot1(&self, pos: u32) -> u32 {
         pos_slot_clz(pos)
     }
 
     /// C: `GetPosSlot2` with `LZMA_LOG_BSR`.
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64", target_arch = "wasm32"))]
     #[inline]
     fn get_pos_slot2(&self, pos: u32) -> u32 {
         pos_slot_clz(pos)
     }
 
     /// C: `GetPosSlot` with `LZMA_LOG_BSR`.
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64", target_arch = "wasm32"))]
     #[inline]
     fn get_pos_slot(&self, pos: u32) -> u32 {
         pos_slot_clz(pos)
@@ -2176,6 +2183,12 @@ impl LzmaEnc {
         // input; otherwise the one-thread choice below, whose matches the
         // C's `mtMode = 0` encoder finds.
         if self.multi_thread && self.finder_threads {
+            // The inline finder is the threaded one without its threads, so
+            // it finds the same matches, BT3's included.
+            #[cfg(feature = "std")]
+            if !crate::mt::can_start_threads() {
+                return FinderMode::Inline;
+            }
             return FinderMode::Threaded;
         }
         #[cfg(feature = "kernel-ab")]
@@ -2665,7 +2678,7 @@ impl SeqOutStream for LimitedSink<'_> {
 /// C: `LzmaEnc_FastPosInit`.
 #[cfg(any(
     all(test, feature = "std"),
-    not(any(target_arch = "arm", target_arch = "aarch64"))
+    not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "wasm32"))
 ))]
 fn fast_pos_init() -> Vec<u8> {
     let mut g = vec![0u8; 1 << K_NUM_LOG_BITS];
@@ -2682,12 +2695,14 @@ fn fast_pos_init() -> Vec<u8> {
     g
 }
 
-/// C: `BSR2_RET` / `GetPosSlot`, with `LZMA_LOG_BSR` enabled on ARM.
+/// C: `BSR2_RET` / `GetPosSlot`, with `LZMA_LOG_BSR` enabled on ARM
+/// and wasm32.
 /// The parser also computes `GetPosSlot2` speculatively for distances below
 /// 128, then ignores it. Define 0/1 here before subtracting or shifting.
 #[cfg(any(
     target_arch = "arm",
     target_arch = "aarch64",
+    target_arch = "wasm32",
     all(test, feature = "std")
 ))]
 #[inline]

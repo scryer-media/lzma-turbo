@@ -658,6 +658,9 @@ impl XzAdaptiveDecoder {
         packed: u64,
         unpacked: u64,
     ) -> XzResult<Dispatch> {
+        if !crate::mt::can_start_threads() {
+            return Ok(Dispatch::No);
+        }
         if unpacked > self.block_cap() {
             return Err(self.err(XzErrorKind::TooMuchOutput {
                 limit: self.block_cap(),
