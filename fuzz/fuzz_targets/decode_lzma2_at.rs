@@ -1,9 +1,10 @@
 //! Arbitrary bytes as a raw LZMA2 stream sitting at an offset inside a larger
-//! source, decoded by `Lzma2ParallelDecoder::decode_at`, by `decode` over the
-//! same bytes, and by the single-threaded decoder.
+//! source, decoded by `Lzma2ParallelDecoder::decode_at`, by
+//! `Lzma2AdaptiveDecoder::set_source`, by `decode` over the same bytes, and by
+//! the single-threaded decoder.
 //!
 //! The property is agreement. A stream that ends at an end marker gives the
-//! same bytes from all three; one that does not is refused by all three. A
+//! same bytes from all four; one that does not is refused by all four. A
 //! refused stream may leave different amounts of output behind - `decode`
 //! drops a whole block on an error inside it, `decode_at` keeps every run that
 //! decoded - but whatever either wrote must be what the single-threaded
@@ -12,10 +13,14 @@
 //! scan, the in-order writer or the hand-over lost or duplicated output.
 #![no_main]
 
-use std::io::Write;
+use std::io::{self, Write};
+use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
-use lzma_turbo::{FinishMode, Lzma2Decoder, Lzma2MtOptions, Lzma2ParallelDecoder, Status};
+use lzma_turbo::{
+    DrainStatus, FinishMode, Lzma2AdaptiveDecoder, Lzma2Decoder, Lzma2MtOptions,
+    Lzma2ParallelDecoder, ReadAt, Status,
+};
 
 /// Bound on the output any path may produce before the case is abandoned.
 const MAX_OUT: usize = 1 << 24;
@@ -61,9 +66,33 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(*n, by_offset.out.len() as u64, "decode_at miscounted");
     }
 
+    let piece = [1, 17, 4096, 1 << 20][usize::from(data[2] / 17 % 4)];
+    let Ok(mut ad) = Lzma2AdaptiveDecoder::new(dict_prop, &opts) else {
+        return;
+    };
+    ad.set_dictionary_charged(data[2] / 68 % 2 == 1);
+    ad.set_source(Arc::new(Shared(src)), lead as u64, len, piece)
+        .expect("nothing was fed");
+    let mut by_source = Vec::new();
+    let source_ok = loop {
+        let status = ad.drain(|off, b| {
+            assert_eq!(off, by_source.len() as u64, "a block out of order");
+            by_source.extend_from_slice(b);
+        });
+        match status {
+            Ok(DrainStatus::Finished) => break true,
+            Ok(DrainStatus::NeedsMoreInput) => panic!("asked to be fed beside a source"),
+            Ok(DrainStatus::Progress) => {}
+            Err(_) => break false,
+        }
+        // A refused stream is decoded further than the reference kept.
+        assert!(by_source.len() <= MAX_OUT + 4096, "the source decoder overran");
+    };
+
     for (who, ok, out) in [
         ("decode", stream_ok, &by_stream.out),
         ("decode_at", res.is_ok(), &by_offset.out),
+        ("set_source", source_ok, &by_source),
     ] {
         assert_eq!(ok, ref_ok, "{who} disagrees on accepting the stream");
         if ref_ok {
@@ -78,6 +107,15 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 });
+
+/// Bytes several threads read by position.
+struct Shared(Vec<u8>);
+
+impl ReadAt for Shared {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.0.as_slice().read_at(buf, offset)
+    }
+}
 
 /// The reference: the bytes the single-threaded decoder produced and whether
 /// the stream ended at an end marker; `None` when it outgrew [`MAX_OUT`]. A

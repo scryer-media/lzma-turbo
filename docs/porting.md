@@ -229,6 +229,14 @@ How each constraint is met:
    `Lzma2Frame`, which is O(1) state: nothing is ever re-scanned.
    (`tests/adaptive.rs::feeding_one_byte_at_a_time_decodes_the_same_stream`.)
 
+   A stream that is already all there is given to `set_source` instead. The
+   drain reads the chunk headers by position, a run ahead, and the thread
+   that decodes a run reads its payload in pieces through the block decoder's
+   resumable state, so no packed run is held. Past a header that does not
+   scan the calling thread decodes in order, and stops where it would have.
+   (`src/mt/source.rs`,
+   `tests/adaptive.rs::a_source_decodes_what_feeding_it_does`.)
+
 2. **Run discovery is a separate, cheap, public function over bytes.**
    `Lzma2RunScanner` reads control bytes and skips payloads — O(chunks), no
    decoding — and yields `Lzma2Run { in_offset, packed_len, out_offset,
