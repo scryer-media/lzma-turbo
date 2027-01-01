@@ -55,6 +55,11 @@ use mtdec::{MtDec, ReplayBuf};
 ///
 /// Where it is `false`, the threaded encoders and decoders run on the
 /// caller's thread. Neither's output depends on the thread count.
+// Natively only the encoders and the xz readers ask.
+#[cfg_attr(
+    not(any(target_family = "wasm", feature = "enc", feature = "xz")),
+    allow(dead_code)
+)]
 pub(crate) fn can_start_threads() -> bool {
     #[cfg(not(target_family = "wasm"))]
     {

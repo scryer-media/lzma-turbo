@@ -200,7 +200,7 @@ impl LzmaDec {
 
     /// As [`LzmaDec::new_probs_only`], on a probability table an earlier
     /// decoder may have written: see [`LzmaDec::with_used_buffers`].
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", feature = "xz"))]
     pub(crate) fn used_probs_only(prop: LzmaProps, probs: Vec<u16>) -> Result<Self, Error> {
         Self::with_buffers(prop, DicBuf::Owned(Vec::new()), 0, probs)
     }

@@ -439,7 +439,7 @@ impl Lzma2Decoder {
 
     /// As [`Lzma2Decoder::new_probs_only`], on another decoder's probability
     /// table: [`Lzma2Decoder::into_buffers`] hands it on.
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", feature = "xz"))]
     pub(crate) fn used_probs_only(
         dict_prop: u8,
         probs: alloc::vec::Vec<u16>,
