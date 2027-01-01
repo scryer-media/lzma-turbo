@@ -15,8 +15,8 @@ use lzma_turbo::xz::{
     CheckType, FILTER_DELTA, FilterFlags, XzAdaptiveDecoder, XzOptions, XzParallelReader, XzReader,
 };
 use lzma_turbo::{
-    DrainStatus, Lzma2Encoder, LzmaEncProps, MatchFinderKind, encode_lzma2, encode_lzma2_mt, encode_lzma_alone,
-    encode_xz, encode_xz_mt, encode_xz_with_filters,
+    DrainStatus, Lzma2Encoder, LzmaEncProps, MatchFinderKind, XzEncoder, encode_lzma_alone,
+    encode_lzma2, encode_lzma2_mt, encode_xz, encode_xz_mt, encode_xz_with_filters,
 };
 use lzma_turbo::{Lzma2Decoder, LzmaAloneHeader, LzmaReader};
 
@@ -164,6 +164,30 @@ fuzz_target!(|data: &[u8]| {
         let xz_mt = encode_xz_mt(src, &props, check, xz_block_size, &filters, threads)
             .expect("our own threaded filtered .xz encodes");
         assert_eq!(xz_mt, xz, "the .xz bytes depend on the threads");
+
+        // And read by position, from inside a larger source, against the
+        // same input pushed.
+        let writer = || {
+            let mut enc = XzEncoder::new(&props).expect("these settings just encoded");
+            enc.set_check(check).expect("a check this build has");
+            enc.set_filters(&filters)
+                .expect("a chain that just encoded");
+            enc.set_block_size(xz_block_size);
+            enc.set_threads(threads);
+            enc
+        };
+        let mut pushed = writer();
+        pushed.push(src).expect("our own .xz encodes pushed");
+        pushed.finish().expect("our own .xz ends");
+        let mut at = Vec::new();
+        writer()
+            .encode_at(data, 4, src.len() as u64, &mut at)
+            .expect("a source in memory encodes");
+        assert_eq!(
+            at,
+            pushed.take_output(),
+            "the .xz bytes depend on how the input is read"
+        );
 
         let mut out = Vec::new();
         XzReader::with_options(Cursor::new(&xz), XzOptions::default())

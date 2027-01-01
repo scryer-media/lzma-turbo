@@ -731,10 +731,40 @@ enum BlockInput {
     At,
 }
 
+/// A whole stream that is one block, for [`Lzma2Encoder::encode_solid_with`].
+#[cfg(feature = "std")]
+enum SolidInput<'s, 'a> {
+    Slice(&'s [u8]),
+    #[cfg_attr(not(feature = "xz"), allow(dead_code))]
+    At(&'s mut AtStream<'a>),
+}
+
+#[cfg(feature = "std")]
+impl SolidInput<'_, '_> {
+    /// The block's length, if a buffer can have it.
+    fn len(&self) -> Option<usize> {
+        match self {
+            SolidInput::Slice(src) => Some(src.len()),
+            SolidInput::At(src) => usize::try_from(src.left).ok(),
+        }
+    }
+
+    fn encode<O: Mt1Output + ?Sized>(
+        self,
+        coder: &mut Lzma2EncInt,
+        out: &mut O,
+    ) -> Result<(), Error> {
+        match self {
+            SolidInput::Slice(src) => coder.encode_mt1_mem(src, out, true),
+            SolidInput::At(src) => coder.encode_mt1_at(src, out, true),
+        }
+    }
+}
+
 /// A source behind a reference, as one that can be made a trait object
 /// whatever `S` is.
 #[cfg(feature = "std")]
-struct ByRef<'s, S: ?Sized>(&'s S);
+pub(crate) struct ByRef<'s, S: ?Sized>(pub(crate) &'s S);
 
 #[cfg(feature = "std")]
 impl<S: crate::mt::ReadAt + ?Sized> crate::mt::ReadAt for ByRef<'_, S> {
@@ -1078,6 +1108,21 @@ impl Lzma2Encoder {
             BLOCK_SIZE_SOLID => u64::from(self.dict_size()),
             other => other,
         };
+        self.block_mem(input, block)
+    }
+
+    /// Whether a thread whose whole stream is one block of `len` bytes is
+    /// estimated to need less memory reading the block by position than
+    /// holding a copy of it: the finder's window and hand-off buffers against
+    /// the copy. The xz writer, whose blocks are such streams, decides with
+    /// it.
+    #[cfg(all(feature = "std", feature = "xz"))]
+    pub(crate) fn solid_at_is_smaller(&mut self, len: u64) -> bool {
+        self.block_mem(BlockInput::At, len) < self.block_mem(BlockInput::Copied, len)
+    }
+
+    /// [`Self::block_thread_mem`] for a block of `block` bytes.
+    fn block_mem(&mut self, input: BlockInput, block: u64) -> u64 {
         // C: `destBlockSize` in `Lzma2Enc_Encode2`, plus the block's own copy
         // of the input that `MtCoder` holds when it reads a stream.
         let copy = if input == BlockInput::Copied {
@@ -1301,16 +1346,37 @@ impl Lzma2Encoder {
         self.encode_solid_synced(src, storage)
     }
 
+    /// As [`Lzma2Encoder::encode_solid_reusing`], reading the block by
+    /// position through the finder's window. The bytes are the same.
+    #[cfg(all(feature = "std", feature = "xz"))]
+    pub(crate) fn encode_solid_at(
+        &mut self,
+        src: &mut AtStream<'_>,
+        storage: Vec<u8>,
+    ) -> Result<(Vec<u8>, usize), Error> {
+        self.sync_coder()?;
+        self.encode_solid_with(SolidInput::At(src), storage)
+    }
+
     /// [`Lzma2Encoder::encode_solid_reusing`] once `sync_coder` has run.
     #[cfg(feature = "std")]
     fn encode_solid_synced(
         &mut self,
         src: &[u8],
+        storage: Vec<u8>,
+    ) -> Result<(Vec<u8>, usize), Error> {
+        self.encode_solid_with(SolidInput::Slice(src), storage)
+    }
+
+    #[cfg(feature = "std")]
+    fn encode_solid_with(
+        &mut self,
+        src: SolidInput<'_, '_>,
         mut storage: Vec<u8>,
     ) -> Result<(Vec<u8>, usize), Error> {
         let capacity = src
             .len()
-            .checked_add(src.len() >> 10)
+            .and_then(|len| len.checked_add(len >> 10))
             .and_then(|size| size.checked_add(16));
         if capacity.is_none_or(|size| storage.len() < size) {
             let replacement = capacity.and_then(|size| super::lz_find::zeroed_vec::<u8>(size).ok());
@@ -1318,7 +1384,7 @@ impl Lzma2Encoder {
                 // Preserve the public memory API's highly compressible-input
                 // fallback when a worst-case contiguous reservation fails.
                 let mut out = Vec::new();
-                self.coder.encode_mt1_mem(src, &mut out, true)?;
+                src.encode(&mut self.coder, &mut out)?;
                 let written = out.len();
                 return Ok((out, written));
             };
@@ -1328,7 +1394,7 @@ impl Lzma2Encoder {
             data: &mut storage,
             written: 0,
         };
-        self.coder.encode_mt1_mem(src, &mut out, true)?;
+        src.encode(&mut self.coder, &mut out)?;
         let written = out.written;
         Ok((storage, written))
     }
@@ -2102,6 +2168,33 @@ pub fn encode_lzma2_mt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The choice the xz writer makes. A binary tree reads a copied block in
+    /// place, so a block the window is shorter than is read by position and
+    /// any other copied. The hash chains of the low levels have a window
+    /// either way, and a copy only adds to it.
+    #[cfg(all(feature = "std", feature = "xz"))]
+    #[test]
+    fn a_block_is_read_by_position_where_that_is_smaller() {
+        for (level, dict, finder_threads, short) in [
+            (1, 1 << 20, 1, true),
+            (3, 4 << 20, 1, true),
+            (5, 1 << 16, 1, false),
+            (5, 1 << 16, 2, false),
+            (6, 8 << 20, 1, false),
+            (6, 8 << 20, 2, false),
+        ] {
+            let props = LzmaEncProps::xz_preset(level, false)
+                .unwrap()
+                .with_dict_size(dict)
+                .with_num_threads(finder_threads);
+            let mut enc = Lzma2Encoder::new(&props).unwrap();
+            let what = format!("level {level} dict {dict} finder threads {finder_threads}");
+            let long = (8 * u64::from(dict)).max(6 << 20);
+            assert!(enc.solid_at_is_smaller(long), "{what}");
+            assert_eq!(enc.solid_at_is_smaller(100_000), short, "{what}");
+        }
+    }
 
     #[cfg(feature = "std")]
     #[test]

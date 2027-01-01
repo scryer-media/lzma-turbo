@@ -37,7 +37,7 @@ use std::time::Instant;
 use lzma_turbo::xz::{CheckType, FilterFlags, XzOptions, XzParallelReader, XzReader};
 use lzma_turbo::{
     BLOCK_SIZE_AUTO, DrainStatus, Lzma2AdaptiveDecoder, Lzma2Encoder, Lzma2MtOptions,
-    Lzma2ParallelDecoder, Lzma2Reader, LzmaEncProps, LzmaReader, XzWriter,
+    Lzma2ParallelDecoder, Lzma2Reader, LzmaEncProps, LzmaReader, ReaderMemory, XzWriter,
 };
 
 use crate::{Crc32, OUT_CHUNK, alloc_watch_peak, alloc_watch_reset, dict_size_from_prop};
@@ -73,7 +73,14 @@ pub const HELP: &str = "\
                    lzmars-lzma2   lzma-rs, the lzma2 lane's input
                    lzmars-xz      lzma-rs over a whole .xz file
                    xz             XzReader over a whole .xz file
-                   xz-par         XzParallelReader, --threads N
+                   xz-par         XzParallelReader, --threads N, optional
+                                  --memory-limit B
+                   xz-par-at      XzParallelReader::with_source on the file,
+                                  otherwise as xz-par
+                   xz-each        the whole file --repeat N times from memory,
+                                  a new XzReader each time
+                   xz-each-reused the same, each XzReader on the buffers of
+                                  the one before
                    liblzma        the liblzma crate (C), --threads N
                    liblzma-lzma1  the liblzma crate over a .lzma file
                    encode-7z      Lzma2Encoder at 7-Zip's level P with N
@@ -82,6 +89,11 @@ pub const HELP: &str = "\
                                   --out FILE and taking the input's CRC-32
                    encode         XzWriter at --preset P, --threads N,
                                   optional --filter F
+                   encode-at      XzEncoder::encode_at on the file, otherwise
+                                  as encode, and the same bytes
+                   encode-mem     encode_xz_mt on the file in memory, with
+                                  encode's settings; the input buffer is not
+                                  in the peak
                    rust2-encode   lzma-rust2 XzWriter (XzWriterMt above one
                                   thread) at --preset P, --threads N
                    liblzma-encode the liblzma crate's .xz encoder at
@@ -90,8 +102,10 @@ pub const HELP: &str = "\
                                   --filter F --direction encode|decode
                  F is x86, arm, armthumb, arm64, ppc, sparc, ia64, riscv,
                  delta:N (distance N) or bcj2 (filter lane only)
-  --memory-limit B  the adaptive lane's memory limit in bytes, or with an
-                 M or G suffix in MiB or GiB (default: none)
+  --memory-limit B  the memory limit of the adaptive, xz-par and xz-par-at
+                 lanes in bytes, or with an M or G suffix in MiB or GiB
+                 (default: none)
+  --repeat N     how often the xz-each lanes decode the file (default: 100)
   --verify       a decoder shot also reports a CRC-32 of what it decoded,
                  at the cost of a pass over it inside the timed region";
 
@@ -105,8 +119,10 @@ pub struct Shot {
     pub encode: bool,
     /// Whether a decoder hashes its output for the harness to check.
     pub verify: bool,
-    /// The adaptive lane's memory limit.
+    /// The memory limit of the lanes that take one.
     pub memory_limit: u64,
+    /// How often the `xz-each` lanes decode their file.
+    pub repeat: usize,
     /// Where an encode shot that writes a file puts it (`encode-7z`).
     pub out: Option<std::path::PathBuf>,
 }
@@ -142,7 +158,7 @@ pub fn run(shot: &Shot, file: Option<&Path>) -> i32 {
                 shot.threads,
                 shot.preset,
                 shot.filter.as_deref().unwrap_or(""),
-                if shot.encode || shot.lane == "encode" || shot.lane == "encode-7z" {
+                if shot.encode || shot.lane.starts_with("encode") {
                     "encode"
                 } else {
                     "decode"
@@ -290,11 +306,20 @@ fn measure(shot: &Shot, path: &Path) -> Result<Line, String> {
         }
         "xz-par" => {
             let file = File::open(path).map_err(|e| e.to_string())?;
-            let opts = XzOptions::default().with_threads(shot.threads.max(1));
+            let opts = xz_options(shot);
             read_all(bytes_in, shot.verify, || {
                 XzParallelReader::with_options(file, opts).map_err(|e| e.to_string())
             })
         }
+        "xz-par-at" => {
+            let file = File::open(path).map_err(|e| e.to_string())?;
+            let opts = xz_options(shot);
+            read_all(bytes_in, shot.verify, || {
+                XzParallelReader::with_source(std::sync::Arc::new(file), 0, bytes_in, opts)
+                    .map_err(|e| e.to_string())
+            })
+        }
+        "xz-each" | "xz-each-reused" => xz_each(shot, path, bytes_in),
         "liblzma" => {
             let file = open(path)?;
             let threads = u32::try_from(shot.threads.max(1)).map_err(|e| e.to_string())?;
@@ -368,6 +393,7 @@ fn measure(shot: &Shot, path: &Path) -> Result<Line, String> {
             })
         }
         "encode" => encode(shot, path, bytes_in),
+        "encode-at" | "encode-mem" => encode_held(shot, path, bytes_in),
         "encode-7z" => encode_7z(shot, path, bytes_in),
         "rust2-encode" | "liblzma-encode" => encode_reference(shot, path, bytes_in),
         "filter" => filter(shot, path, bytes_in),
@@ -516,6 +542,50 @@ fn read_all<R: Read>(
         bytes_out,
         crc32: sink.crc.map(|mut c| c.finish()),
         seconds,
+        peak_alloc: alloc_watch_peak(base),
+        input_buffered: 0,
+    })
+}
+
+/// The options of the block-parallel xz lanes.
+fn xz_options(shot: &Shot) -> XzOptions {
+    let opts = XzOptions::default().with_threads(shot.threads.max(1));
+    if shot.memory_limit == u64::MAX {
+        opts
+    } else {
+        opts.with_memory_limit(shot.memory_limit)
+    }
+}
+
+/// One file held in memory and decoded `--repeat` times over, as a consumer
+/// of many short streams decodes them, with new buffers each time or with
+/// the ones the reader before left.
+fn xz_each(shot: &Shot, path: &Path, bytes_in: u64) -> Result<Line, String> {
+    let held = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; READ_CHUNK];
+    let mut sink = Sink::new(shot.verify);
+    let base = alloc_watch_reset();
+    let t0 = Instant::now();
+    let mut memory = ReaderMemory::default();
+    for _ in 0..shot.repeat {
+        let kept = std::mem::take(&mut memory);
+        let mut reader = XzReader::with_memory(held.as_slice(), XzOptions::default(), kept);
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            sink.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        }
+        if shot.lane == "xz-each-reused" {
+            memory = reader.into_memory();
+        }
+    }
+    Ok(Line {
+        bytes_in: bytes_in * shot.repeat as u64,
+        bytes_out: sink.written,
+        crc32: sink.crc.map(|mut c| c.finish()),
+        seconds: t0.elapsed().as_secs_f64(),
         peak_alloc: alloc_watch_peak(base),
         input_buffered: 0,
     })
@@ -672,6 +742,70 @@ fn encode(shot: &Shot, path: &Path, bytes_in: u64) -> Result<Line, String> {
     Ok(Line {
         bytes_in,
         bytes_out: sink.written,
+        crc32: None,
+        seconds,
+        peak_alloc: alloc_watch_peak(base),
+        input_buffered: 0,
+    })
+}
+
+/// [`encode`]'s stream written from an input that is all there: read from the
+/// file by position, or compressed out of a buffer that holds it whole.
+fn encode_held(shot: &Shot, path: &Path, bytes_in: u64) -> Result<Line, String> {
+    struct Out(Sink);
+    impl lzma_turbo::SeqOutStream for Out {
+        fn write(&mut self, data: &[u8]) -> Result<(), lzma_turbo::Error> {
+            self.0.write_all(data).map_err(|_| lzma_turbo::Error::Write)
+        }
+    }
+
+    let props = LzmaEncProps::xz_preset(shot.preset, false)
+        .map_err(|e| e.to_string())?
+        .with_num_threads(shot.mf_threads.max(1));
+    let filters = match &shot.filter {
+        Some(f) => vec![filter_flags(f)?],
+        None => Vec::new(),
+    };
+    let threads = shot.threads.max(1);
+    let block_size = if threads > 1 {
+        crate::encode::xz_mt_block_size(props.normalized().dict_size)
+    } else {
+        0
+    };
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let held = if shot.lane == "encode-mem" {
+        std::fs::read(path).map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+    let base = alloc_watch_reset();
+    let t0 = Instant::now();
+    let bytes_out = if shot.lane == "encode-mem" {
+        lzma_turbo::encode_xz_mt(
+            &held,
+            &props,
+            CheckType::Crc64,
+            block_size,
+            &filters,
+            threads,
+        )
+        .map_err(|e| e.to_string())?
+        .len() as u64
+    } else {
+        let mut enc = lzma_turbo::XzEncoder::new(&props).map_err(|e| e.to_string())?;
+        enc.set_check(CheckType::Crc64).map_err(|e| e.to_string())?;
+        enc.set_filters(&filters).map_err(|e| e.to_string())?;
+        enc.set_block_size(block_size);
+        enc.set_threads(threads);
+        let mut out = Out(Sink::new(false));
+        enc.encode_at(&file, 0, bytes_in, &mut out)
+            .map_err(|e| e.to_string())?;
+        out.0.written
+    };
+    let seconds = t0.elapsed().as_secs_f64();
+    Ok(Line {
+        bytes_in,
+        bytes_out,
         crc32: None,
         seconds,
         peak_alloc: alloc_watch_peak(base),
@@ -997,6 +1131,7 @@ mod tests {
             encode: false,
             verify: false,
             memory_limit: u64::MAX,
+            repeat: 1,
             out: None,
         }
     }
@@ -1017,6 +1152,18 @@ mod tests {
         w.write_all(&data).expect("write");
         let want = w.finish().expect("finish").len() as u64;
         assert_eq!(line.bytes_out, want);
+
+        let at = measure(&shot("encode-at"), &input.0).expect("encode-at shot");
+        assert_eq!(at.bytes_out, want);
+        // Blocks above one thread, which are the same bytes from a slice.
+        let blocks = ["encode", "encode-at", "encode-mem"].map(|lane| {
+            let shot = Shot {
+                threads: 2,
+                ..shot(lane)
+            };
+            measure(&shot, &input.0).expect(lane).bytes_out
+        });
+        assert_eq!(blocks, [blocks[0]; 3]);
     }
 
     /// A decoder shot counts its output unless asked to verify it, and then
@@ -1034,6 +1181,9 @@ mod tests {
         for lane in [
             "xz",
             "xz-par",
+            "xz-par-at",
+            "xz-each",
+            "xz-each-reused",
             "lzma2",
             "lzma2-mt",
             "adaptive",

@@ -127,6 +127,14 @@ crate driving the C library through `lzma_stream_decoder_mt`, which is the
 call this crate exists to replace. `liblzma` is a dependency of the bench
 harness only; the library still has none.
 
+`--shot` measures one decode or encode with its peak allocation. Its
+`xz-par-at` lane is `xz-par` with the workers reading the file by position,
+`xz-each-reused` is `xz-each` with each reader on the buffers of the one
+before, and `encode-at` is `encode` reading the file by position. In a
+`kernel-ab` build `LZMA_TURBO_XZ_BUFFERS=new` has the xz decoders allocate for
+every block, and `LZMA_TURBO_XZ_SLICE=copy` has `encode_xz_mt` copy every
+block.
+
 The gates:
 
 | Lane | Gate |
@@ -168,4 +176,10 @@ The same target has `Lzma2AdaptiveDecoder` read that source through
 
 The `decode_reused` target decodes arbitrary LZMA and LZMA2 bytes on the
 buffers an earlier stream left in a `ReaderMemory` and on new ones, and
-requires the same reads and the same error from both.
+requires the same reads and the same error from both. It reads them as an
+`.xz` file as well.
+
+The `decode_xz` target also decodes through `XzParallelReader::with_source`
+from inside a larger source, and requires the output and the error of
+`with_options`. The `encode_round_trip` target requires `XzEncoder::encode_at`
+to write what pushing the same input writes.

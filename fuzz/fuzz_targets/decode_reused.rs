@@ -1,5 +1,5 @@
-//! Arbitrary bytes as a raw LZMA2 or LZMA stream, decoded on the buffers an
-//! earlier stream left behind and on new ones.
+//! Arbitrary bytes as an `.xz` file or a raw LZMA2 or LZMA stream, decoded on
+//! the buffers an earlier stream left behind and on new ones.
 //!
 //! The property is agreement: the same bytes, cut into the same reads, and
 //! the same error. A difference means something the earlier stream left in
@@ -9,6 +9,7 @@
 use std::io::{self, Read};
 
 use libfuzzer_sys::fuzz_target;
+use lzma_turbo::xz::{XzOptions, XzReader};
 use lzma_turbo::{Lzma2Reader, LzmaProps, LzmaReader, ReaderMemory};
 
 /// Bound on the output compared.
@@ -27,6 +28,13 @@ fuzz_target!(|data: &[u8]| {
         _ => 20,
     };
     let stream = &data[2..];
+
+    // The file says what it is, so every input is tried as one.
+    let opts = XzOptions::default().with_memory_limit(8 << 20);
+    same(
+        Ok(XzReader::with_options(stream, opts.clone())),
+        Ok(XzReader::with_memory(stream, opts, used(left))),
+    );
 
     if data[0] & 0x80 == 0 {
         let fresh = Lzma2Reader::with_memory_limit(stream, dict_prop, u64::MAX);

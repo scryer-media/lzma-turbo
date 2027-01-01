@@ -195,6 +195,7 @@ impl<'a> AtInput<'a> {
             from: self,
             at: self.offset + at,
             left: len,
+            tap: None,
         }
     }
 
@@ -212,12 +213,18 @@ impl<'a> AtInput<'a> {
     }
 }
 
+/// What is shown the bytes an [`AtStream`] reads.
+pub(crate) type Tap<'a> = &'a mut (dyn FnMut(&[u8]) + Send + 'a);
+
 /// One block of an [`AtInput`]. Each byte is read once, in order.
 #[cfg(feature = "std")]
 pub(crate) struct AtStream<'a> {
     from: &'a AtInput<'a>,
     at: u64,
     pub(crate) left: u64,
+    /// Shown every byte, once and in order, as it is read: the check an xz
+    /// block carries is over its input.
+    pub(crate) tap: Option<Tap<'a>>,
 }
 
 #[cfg(feature = "std")]
@@ -237,6 +244,9 @@ impl SeqInStream for AtStream<'_> {
                 Ok(n) if n <= want => {
                     self.at += n as u64;
                     self.left -= n as u64;
+                    if let Some(tap) = &mut self.tap {
+                        tap(&buf[..n]);
+                    }
                     return Ok(n);
                 }
                 Ok(_) => {

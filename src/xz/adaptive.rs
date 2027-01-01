@@ -32,7 +32,7 @@ use super::blockdec::{BlockDecoder, BlockLimits};
 use super::check::BlockCheck;
 use super::error::{XzError, XzErrorKind, XzResult};
 use super::index::{IndexFold, MAX_INDEX_SIZE};
-use super::pool::{XzDone, XzJob, XzPool};
+use super::pool::{BlockFail, XzDone, XzJob, XzPool};
 use super::stream::{
     CheckType, STREAM_FOOTER_SIZE, STREAM_HEADER_SIZE, StreamFlags, StreamFooter, StreamHeader,
 };
@@ -40,6 +40,7 @@ use super::vli;
 use crate::buffer::DicBuf;
 use crate::crc::Crc32;
 use crate::mt::adaptive::DrainStatus;
+use crate::reader::ReaderMemory;
 
 /// How much output the chase decoder produces per turn before handing control
 /// back. C: `props.outStep_ST`.
@@ -81,6 +82,11 @@ pub struct XzAdaptiveDecoder {
 
     // The chase.
     st: Option<BlockDecoder>,
+    /// The dictionary and the probability table of the block chased before,
+    /// for the next one chased. The dictionary is released once a block is
+    /// a worker's and at the index, so that it is never held beside the
+    /// blocks in flight or an index that may take the whole memory limit.
+    memory: ReaderMemory,
     st_header_size: usize,
     st_out: Vec<u8>,
 
@@ -146,6 +152,7 @@ impl XzAdaptiveDecoder {
             index_size: 0,
             index_parse: IndexParse::new(),
             st: None,
+            memory: ReaderMemory::default(),
             st_header_size: 0,
             st_out: Vec::new(),
             pool: None,
@@ -320,6 +327,7 @@ impl XzAdaptiveDecoder {
         self.pool = None;
         self.outstanding = 0;
         self.outstanding_bytes = 0;
+        self.memory = ReaderMemory::default();
     }
 
     /// Blocks until a worker hands back a finished block, and takes it in.
@@ -564,6 +572,7 @@ impl XzAdaptiveDecoder {
             self.fold_final = self.fold.finish();
             self.state = State::Index;
             self.index_parse = IndexParse::new();
+            self.memory.dic = Vec::new();
             return Ok(Step::Did);
         };
         if self.avail().len() < header_size {
@@ -577,7 +586,11 @@ impl XzAdaptiveDecoder {
         if let (Some(packed), Some(unpacked)) = (header.compressed_size, header.uncompressed_size)
             && self.threads > 1
         {
-            match self.try_dispatch(header_size, packed, unpacked)? {
+            let dispatched = self.try_dispatch(header_size, packed, unpacked)?;
+            if !matches!(dispatched, Dispatch::No) {
+                self.memory.dic = Vec::new();
+            }
+            match dispatched {
                 Dispatch::Sent => return Ok(Step::Did),
                 Dispatch::Busy => return Ok(Step::Blocked),
                 Dispatch::No => {}
@@ -613,6 +626,7 @@ impl XzAdaptiveDecoder {
             limits,
             self.opts.window.as_ref(),
             &mut window_err,
+            &mut self.memory,
         )
         .map_err(|k| {
             let error = self.err(k);
@@ -741,6 +755,7 @@ impl XzAdaptiveDecoder {
             unpacked_len,
             unpadded_size: unpadded,
             bytes,
+            src: None,
             check,
             verify,
             plan,
@@ -829,7 +844,9 @@ impl XzAdaptiveDecoder {
         }
         self.consume(need);
         let dec = self.st.take().expect("chasing");
-        let check = dec.finish(&tail[padding..]).map_err(|k| self.err(k))?;
+        let check = dec
+            .finish(&tail[padding..], &mut self.memory)
+            .map_err(|k| self.err(k))?;
         if !self.opts.plan.is_none() {
             self.checks.push(check);
         }
@@ -1004,6 +1021,7 @@ impl XzAdaptiveDecoder {
             if self.avail().is_empty() {
                 if self.input_done {
                     self.state = State::Done;
+                    self.memory = ReaderMemory::default();
                     return Ok(Step::Did);
                 }
                 return Ok(Step::Blocked);
@@ -1095,8 +1113,13 @@ impl XzAdaptiveDecoder {
                 window_err,
             } = done;
             self.spare_in.push(bytes);
-            if let Err(kind) = res {
+            if let Err(fail) = res {
                 out.recycle_into(&mut self.spare_out);
+                let kind = match fail {
+                    BlockFail::Xz(kind) => kind,
+                    // Its blocks are handed over whole, never read.
+                    BlockFail::Read(_) => XzErrorKind::Lzma(crate::Error::InternalFailure),
+                };
                 let error = XzError::in_block(kind, stream, block_in_stream, file_offset);
                 return Err(self.window_failed(error, window_err));
             }

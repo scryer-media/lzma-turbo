@@ -5,10 +5,11 @@
 #![no_main]
 
 use std::io::{Cursor, Read};
+use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
-use lzma_turbo::DrainStatus;
 use lzma_turbo::xz::{XzAdaptiveDecoder, XzOptions, XzParallelReader, XzReader};
+use lzma_turbo::{DrainStatus, ReadAt};
 
 /// Small enough that a fuzz case cannot ask for a real allocation, large
 /// enough that a `-0` stream still decodes.
@@ -16,6 +17,15 @@ const MEMORY_LIMIT: u64 = 8 << 20;
 /// A bound on output, so a decompression bomb ends the case instead of the
 /// machine.
 const OUTPUT_LIMIT: u64 = 4 << 20;
+
+/// A source the workers read by position.
+struct Held(Vec<u8>);
+
+impl ReadAt for Held {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        self.0.as_slice().read_at(buf, offset)
+    }
+}
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 2 {
@@ -78,6 +88,36 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(&out, seq);
             }
         }
+    }
+
+    // The same reader with its workers reading their own blocks, from inside
+    // a larger source. It maps the file where the other one does, and where
+    // it decodes it gives the same bytes and the same error.
+    let mut framed = vec![0xA5u8; 3];
+    framed.extend_from_slice(data);
+    framed.extend_from_slice(&[0xA5; 5]);
+    // Whole blocks at one thread too: how much of a bad one comes out first
+    // is otherwise a matter of which decode one thread runs.
+    let opts_mt = opts
+        .clone()
+        .with_threads(threads)
+        .with_verified_output(true);
+    let held = XzParallelReader::with_options(Cursor::new(data), opts_mt.clone());
+    let at = XzParallelReader::with_source(Arc::new(Held(framed)), 3, data.len() as u64, opts_mt);
+    match (held, at) {
+        (Ok(mut held), Ok(mut at)) if held.threads() == at.threads() => {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let x = held.by_ref().take(OUTPUT_LIMIT + 1).read_to_end(&mut a);
+            let y = at.by_ref().take(OUTPUT_LIMIT + 1).read_to_end(&mut b);
+            assert_eq!(a, b, "a source read by the workers changed the output");
+            assert_eq!(
+                x.map_err(|e| (e.kind(), e.to_string())),
+                y.map_err(|e| (e.kind(), e.to_string()))
+            );
+        }
+        // Holding no packed block can only make more fit.
+        (_, Ok(_)) | (Err(_), Err(_)) => {}
+        (Ok(_), Err(e)) => panic!("a source that maps was refused: {e}"),
     }
 
     // The adaptive decoder, fed in the same pieces. It must agree with the

@@ -76,8 +76,8 @@ crypto-host = ["std", "native-crypto"]
 # `sdk-arm64-negative` (what ships), `sdk-arm64`, `sdk-arm64-wide` or
 # `portable`; unset selects what ships. `LZMA_TURBO_BCJ2`,
 # `LZMA_TURBO_TREE_KERNEL`, `LZMA_TURBO_MIXER`, `LZMA_TURBO_ENCODER`,
-# `LZMA_TURBO_FINDER` and `LZMA_TURBO_HC_HEADS` select the other diagnostic
-# arms. `src/kernel_ab.rs` documents every value. Without the feature the
+# `LZMA_TURBO_FINDER`, `LZMA_TURBO_HC_HEADS`, `LZMA_TURBO_XZ_BUFFERS` and
+# `LZMA_TURBO_XZ_SLICE` select the other diagnostic arms. `src/kernel_ab.rs` documents every value. Without the feature the
 # shipped build has neither the branch nor the environment lookup, and the
 # diagnostic kernels are not compiled. See `docs/simd-kernels-report.md`.
 kernel-ab = ["std", "enc", "xz"]

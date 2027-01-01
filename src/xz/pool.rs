@@ -20,6 +20,9 @@
 //! LZMA2, run the converters over the finished block in place, and compute the
 //! check - all of it off the thread that is draining the output, which is the
 //! same rule the LZMA2 workers follow (see [`crate::checksum`]).
+//!
+//! The one allocation a worker does own, the probability table, it keeps from
+//! block to block.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -30,13 +33,39 @@ use std::thread::JoinHandle;
 
 use super::block::{BlockHeader, header_size_from_first_byte};
 use super::check::{BlockCheck, RunningCheck};
-use super::error::XzErrorKind;
+use super::error::{XzError, XzErrorKind};
+use super::source::XzSource;
 use super::stream::CheckType;
 use crate::buffer::DicBuf;
 use crate::error::{FinishMode, Status};
 use crate::lzma2::Lzma2Decoder;
 use crate::mt::checksum::ChecksumPlan;
 use crate::window::WindowBacking;
+
+/// The most of a block's packed data that is in memory at once when it is
+/// decoded as it is read, rather than handed over whole.
+pub(crate) const PIECE: usize = 256 << 10;
+
+/// Why a block did not decode.
+#[derive(Debug)]
+pub(crate) enum BlockFail {
+    /// The block is malformed, or costs more than it may.
+    Xz(XzErrorKind),
+    /// The source it is read from failed.
+    Read(std::io::Error),
+}
+
+impl From<XzErrorKind> for BlockFail {
+    fn from(kind: XzErrorKind) -> Self {
+        BlockFail::Xz(kind)
+    }
+}
+
+impl From<std::io::Error> for BlockFail {
+    fn from(error: std::io::Error) -> Self {
+        BlockFail::Read(error)
+    }
+}
 
 /// One whole block on its way to a worker.
 pub(crate) struct XzJob {
@@ -54,8 +83,12 @@ pub(crate) struct XzJob {
     pub(crate) unpacked_len: usize,
     /// The block's unpadded size from the index: header, data and check.
     pub(crate) unpadded_size: u64,
-    /// The block as it sits in the file, padded to a multiple of four.
+    /// The block as it sits in the file, padded to a multiple of four; or,
+    /// with `src`, a buffer recycled from an earlier block.
     pub(crate) bytes: Vec<u8>,
+    /// Where the worker reads the block from itself, in pieces, at
+    /// `file_offset`.
+    pub(crate) src: Option<XzSource>,
     /// The check every block in the stream carries.
     pub(crate) check: CheckType,
     /// Whether to compute it.
@@ -81,7 +114,7 @@ pub(crate) struct XzDone {
     pub(crate) unpacked_len: usize,
     /// Whether the block decoded, and why not if it did not. The buffers come
     /// back either way so they can be used again.
-    pub(crate) res: Result<(), XzErrorKind>,
+    pub(crate) res: Result<(), BlockFail>,
     /// The block's buffer: owned, or the caller memory it was lent, which is
     /// released when this is dropped.
     pub(crate) out: DicBuf,
@@ -208,6 +241,9 @@ impl Drop for XzPool {
 
 /// A worker's whole life: park on the channel, decode one block, park again.
 fn worker(rx: &Mutex<Receiver<XzJob>>, tx: &Sender<XzDone>, cancel: &AtomicBool) {
+    // Kept from block to block: every LZMA2 decoder's table is one size. A
+    // block that fails leaves it empty, and the next allocates again.
+    let mut probs = Vec::new();
     loop {
         let mut job = {
             let g = match rx.lock() {
@@ -221,16 +257,31 @@ fn worker(rx: &Mutex<Receiver<XzJob>>, tx: &Sender<XzDone>, cancel: &AtomicBool)
         };
 
         let (res, checks) = if cancel.load(Ordering::Relaxed) {
-            (Err(XzErrorKind::Lzma(crate::Error::Cancelled)), None)
+            (
+                Err(BlockFail::Xz(XzErrorKind::Lzma(crate::Error::Cancelled))),
+                None,
+            )
         } else {
             // A worker that died without answering would leave its dispatcher
             // waiting for a block that is never coming, so a panic is caught
             // and reported as the internal failure it is.
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_block(&mut job)))
-            {
+            let decoded =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.src.take() {
+                    Some(mut src) => {
+                        src.set_pos(job.file_offset);
+                        read_block(&mut job, &mut src, &mut probs, cancel)
+                    }
+                    None => decode_block(&mut job, &mut probs).map_err(BlockFail::Xz),
+                }));
+            match decoded {
                 Ok(Ok(checks)) => (Ok(()), checks),
                 Ok(Err(e)) => (Err(e), None),
-                Err(_) => (Err(XzErrorKind::Lzma(crate::Error::InternalFailure)), None),
+                Err(_) => (
+                    Err(BlockFail::Xz(XzErrorKind::Lzma(
+                        crate::Error::InternalFailure,
+                    ))),
+                    None,
+                ),
             }
         };
 
@@ -259,16 +310,20 @@ fn worker(rx: &Mutex<Receiver<XzJob>>, tx: &Sender<XzDone>, cancel: &AtomicBool)
 ///
 /// C: `XzDecMt_Callback_Code` in `C/XzDecMt.c`, which is the same three steps
 /// in the same order: the block header, the coder chain, the check.
-fn decode_block(job: &mut XzJob) -> Result<Option<BlockCheck>, XzErrorKind> {
+fn decode_block(job: &mut XzJob, probs: &mut Vec<u16>) -> Result<Option<BlockCheck>, XzErrorKind> {
     // The input buffer goes back to the job whatever happens, so that the
     // dispatcher can read the next block into it.
     let bytes = core::mem::take(&mut job.bytes);
-    let result = decode_block_in(job, &bytes);
+    let result = decode_block_in(job, &bytes, probs);
     job.bytes = bytes;
     result
 }
 
-fn decode_block_in(job: &mut XzJob, bytes: &[u8]) -> Result<Option<BlockCheck>, XzErrorKind> {
+fn decode_block_in(
+    job: &mut XzJob,
+    bytes: &[u8],
+    probs: &mut Vec<u16>,
+) -> Result<Option<BlockCheck>, XzErrorKind> {
     let check_size = job.check.size();
     let (header, header_size, packed_len) = block_header(job, bytes)?;
     let data_end = header_size + packed_len;
@@ -280,7 +335,7 @@ fn decode_block_in(job: &mut XzJob, bytes: &[u8]) -> Result<Option<BlockCheck>, 
     if bytes[data_end..padded_end].iter().any(|&b| b != 0) {
         return Err(XzErrorKind::BadPadding);
     }
-    let mut dec = block_decoder(job, &header)?;
+    let mut dec = block_decoder(job, &header, probs)?;
     let (used, status) = match dec.decode_block(
         job.unpacked_len,
         &bytes[header_size..data_end],
@@ -298,6 +353,7 @@ fn decode_block_in(job: &mut XzJob, bytes: &[u8]) -> Result<Option<BlockCheck>, 
         dec,
         used == packed_len && status == Status::FinishedWithMark,
         &bytes[padded_end..padded_end + check_size],
+        probs,
     )
 }
 
@@ -332,12 +388,16 @@ fn block_header(job: &XzJob, bytes: &[u8]) -> Result<(BlockHeader, usize, usize)
     Ok((header, header_size, packed_len))
 }
 
-fn block_decoder(job: &mut XzJob, header: &BlockHeader) -> Result<Lzma2Decoder, XzErrorKind> {
+fn block_decoder(
+    job: &mut XzJob,
+    header: &BlockHeader,
+    probs: &mut Vec<u16>,
+) -> Result<Lzma2Decoder, XzErrorKind> {
     // The LZMA2, decoded straight into the block's output buffer, which is
     // also its dictionary.
     // The decoder first, so that a refusal leaves the job's buffer with it.
     let want = job.unpacked_len;
-    let mut dec = Lzma2Decoder::new_probs_only(header.chain.dict_prop)?;
+    let mut dec = Lzma2Decoder::used_probs_only(header.chain.dict_prop, core::mem::take(probs))?;
     let buf = match &job.window {
         // This worker's own window, asked for here and released when the
         // block's buffer is dropped after it has been handed over. A refusal
@@ -385,6 +445,7 @@ fn finish_block(
     mut dec: Lzma2Decoder,
     exact_marked_input: bool,
     expected: &[u8],
+    probs: &mut Vec<u16>,
 ) -> Result<Option<BlockCheck>, XzErrorKind> {
     let want = job.unpacked_len;
     let produced = dec.dic_pos();
@@ -395,6 +456,11 @@ fn finish_block(
     // `LZMA_STATUS_FINISHED_WITH_MARK` from `LZMA2_STATE_FINISHED`, and the
     // `XzUnpacker_Code` caller that will not close a block before it.
     let mut out = dec.take_block_buf();
+    *probs = dec.into_buffers().1;
+    #[cfg(feature = "kernel-ab")]
+    if !crate::kernel_ab::xz_keep_buffers() {
+        *probs = Vec::new();
+    }
     // The block's boundaries came from the index, so a block that did not
     // consume exactly its compressed data, or did not produce exactly what
     // the index promised, does not match the file it came from.
@@ -426,23 +492,27 @@ fn feed_block<R: std::io::Read>(
     src: &mut R,
     packed_len: usize,
     unpacked_len: usize,
-    located: &impl Fn(XzErrorKind) -> std::io::Error,
-) -> std::io::Result<(usize, Status)> {
-    let capacity = packed_len.min(256 << 10);
+    cancel: &AtomicBool,
+) -> Result<(usize, Status), BlockFail> {
+    let capacity = packed_len.min(PIECE);
     if input.len() < capacity {
         input
             .try_reserve_exact(capacity - input.len())
-            .map_err(|_| located(XzErrorKind::Lzma(crate::Error::Alloc)))?;
+            .map_err(|_| XzErrorKind::Lzma(crate::Error::Alloc))?;
         input.resize(capacity, 0);
     }
     let mut used_total = 0;
     let mut status = Status::NotSpecified;
     while used_total < packed_len {
+        // Reading may be slow, and a decode being dropped waits for this.
+        if cancel.load(Ordering::Relaxed) {
+            return Err(XzErrorKind::Lzma(crate::Error::Cancelled).into());
+        }
         let size = (packed_len - used_total).min(capacity);
         src.read_exact(&mut input[..size])?;
         let (used, next_status) = dec
             .decode_block(unpacked_len, &input[..size], FinishMode::End)
-            .map_err(|e| located(XzErrorKind::Lzma(e)))?;
+            .map_err(XzErrorKind::Lzma)?;
         used_total += used;
         status = next_status;
         if used != size || status == Status::FinishedWithMark {
@@ -452,50 +522,60 @@ fn feed_block<R: std::io::Read>(
     Ok((used_total, status))
 }
 
-/// C: `XzDecMt_Decode_ST` refills a bounded input buffer while retaining coder
-/// state. Keep this reader's stronger contract: no output before block checks.
+/// As [`read_block`], on the caller's own thread, with its failures as the
+/// reader returns them.
 pub(crate) fn decode_block_reader<R: std::io::Read + std::io::Seek>(
     job: &mut XzJob,
     src: &mut R,
+    probs: &mut Vec<u16>,
 ) -> std::io::Result<Option<BlockCheck>> {
+    read_block(job, src, probs, &AtomicBool::new(false)).map_err(|fail| match fail {
+        BlockFail::Xz(kind) => {
+            let at = XzError::in_block(kind, job.stream, job.block_in_stream, job.file_offset);
+            super::error::to_io(at, job.window_err.take())
+        }
+        BlockFail::Read(error) => error,
+    })
+}
+
+/// Decodes one whole block, reading it from `src` in pieces. `src` stands
+/// at the block's first byte, and is left at the end of the padded block.
+///
+/// C: `XzDecMt_Decode_ST` refills a bounded input buffer while retaining coder
+/// state. Keep this reader's stronger contract: no output before block checks.
+fn read_block<R: std::io::Read + std::io::Seek>(
+    job: &mut XzJob,
+    src: &mut R,
+    probs: &mut Vec<u16>,
+    cancel: &AtomicBool,
+) -> Result<Option<BlockCheck>, BlockFail> {
     use std::io::SeekFrom;
-    let stream = job.stream;
-    let block = job.block_in_stream;
     let offset = job.file_offset;
-    let located =
-        |kind| std::io::Error::from(super::error::XzError::in_block(kind, stream, block, offset));
     let mut header_bytes = [0u8; 1024];
     src.read_exact(&mut header_bytes[..1])?;
-    let header_size = header_size_from_first_byte(header_bytes[0])
-        .ok_or_else(|| located(XzErrorKind::BadBlockHeader))?;
+    let header_size =
+        header_size_from_first_byte(header_bytes[0]).ok_or(XzErrorKind::BadBlockHeader)?;
     if header_size as u64 + job.check.size() as u64 > job.unpadded_size {
-        return Err(located(XzErrorKind::BadBlockHeader));
+        return Err(XzErrorKind::BadBlockHeader.into());
     }
     src.read_exact(&mut header_bytes[1..header_size])?;
-    let (header, _, packed_len) =
-        block_header(job, &header_bytes[..header_size]).map_err(located)?;
+    let (header, _, packed_len) = block_header(job, &header_bytes[..header_size])?;
     let data_start = offset
         .checked_add(header_size as u64)
-        .ok_or_else(|| located(XzErrorKind::SizeMismatch))?;
+        .ok_or(XzErrorKind::SizeMismatch)?;
     let data_end = data_start
         .checked_add(packed_len as u64)
-        .ok_or_else(|| located(XzErrorKind::SizeMismatch))?;
+        .ok_or(XzErrorKind::SizeMismatch)?;
     let padding = (4 - packed_len % 4) % 4;
     let trailer_len = padding + job.check.size();
     let mut trailer = [0u8; 67];
     src.seek(SeekFrom::Start(data_end))?;
     src.read_exact(&mut trailer[..trailer_len])?;
     if trailer[..padding].iter().any(|&b| b != 0) {
-        return Err(located(XzErrorKind::BadPadding));
+        return Err(XzErrorKind::BadPadding.into());
     }
     src.seek(SeekFrom::Start(data_start))?;
-    let mut dec = match block_decoder(job, &header) {
-        Ok(dec) => dec,
-        Err(kind) => {
-            let at = super::error::XzError::in_block(kind, stream, block, offset);
-            return Err(super::error::to_io(at, job.window_err.take()));
-        }
-    };
+    let mut dec = block_decoder(job, &header, probs)?;
     // Both recycled buffers go back to the job whatever happens.
     let mut input = core::mem::take(&mut job.bytes);
     let fed = feed_block(
@@ -504,7 +584,7 @@ pub(crate) fn decode_block_reader<R: std::io::Read + std::io::Seek>(
         src,
         packed_len,
         job.unpacked_len,
-        &located,
+        cancel,
     );
     job.bytes = input;
     let (used_total, status) = match fed {
@@ -520,8 +600,8 @@ pub(crate) fn decode_block_reader<R: std::io::Read + std::io::Seek>(
         dec,
         used_total == packed_len && status == Status::FinishedWithMark,
         &trailer[padding..trailer_len],
-    )
-    .map_err(located)?;
+        probs,
+    )?;
     // Match the buffered reader's cursor after the complete padded block.
     src.seek(SeekFrom::Start(data_end + trailer_len as u64))?;
     Ok(checks)
@@ -558,6 +638,7 @@ mod tests {
             unpacked_len: source.len(),
             unpadded_size: block.record.unpadded_size,
             bytes: file[start..start + padded].to_vec(),
+            src: None,
             check: CheckType::Crc32,
             verify: true,
             plan: ChecksumPlan::none(),
@@ -576,7 +657,7 @@ mod tests {
     fn a_block_that_fails_to_decode_returns_both_recycled_buffers() {
         let (mut job, _) = corrupt_job();
         let input = job.bytes.capacity();
-        assert!(decode_block(&mut job).is_err());
+        assert!(decode_block(&mut job, &mut Vec::new()).is_err());
         assert!(capacity(&mut job) >= 1 << 16, "the output buffer was lost");
         assert_eq!(job.bytes.capacity(), input, "the input buffer was lost");
 
@@ -584,7 +665,7 @@ mod tests {
         let mut src = Cursor::new(&file);
         src.set_position(job.file_offset);
         job.bytes = Vec::with_capacity(1 << 12);
-        assert!(decode_block_reader(&mut job, &mut src).is_err());
+        assert!(decode_block_reader(&mut job, &mut src, &mut Vec::new()).is_err());
         assert!(capacity(&mut job) >= 1 << 16, "the output buffer was lost");
         assert!(job.bytes.capacity() >= 1 << 12, "the input buffer was lost");
     }

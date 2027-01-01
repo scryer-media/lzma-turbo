@@ -150,9 +150,20 @@ impl Lzma2Decoder {
         prop: LzmaProps,
         dic: crate::window::CallerWindow,
     ) -> Result<Self, Error> {
+        Self::with_caller_dic_and_probs(prop, dic, alloc::vec::Vec::new())
+    }
+
+    /// As [`Lzma2Decoder::with_caller_dic`], on another decoder's
+    /// probability table.
+    #[cfg(feature = "std")]
+    pub(crate) fn with_caller_dic_and_probs(
+        prop: LzmaProps,
+        dic: crate::window::CallerWindow,
+        probs: alloc::vec::Vec<u16>,
+    ) -> Result<Self, Error> {
         let mut p = Lzma2Decoder {
             frame: Lzma2Frame::new(),
-            decoder: LzmaDec::with_caller_dic(prop, dic)?,
+            decoder: LzmaDec::with_caller_dic_and_probs(prop, dic, probs)?,
         };
         p.reset();
         Ok(p)
@@ -418,14 +429,24 @@ impl Lzma2Decoder {
     /// with [`Lzma2Decoder::set_block_buf`].
     #[cfg(feature = "std")]
     pub(crate) fn new_probs_only(dict_prop: u8) -> Result<Self, Error> {
-        if dict_prop > 40 {
-            return Err(Error::UnsupportedProps);
-        }
-        let dic_size = frame::dic_size_from_prop_full(dict_prop);
-        let prop = LzmaProps::new(LZMA2_LCLP_MAX, 0, 0, dic_size.max(LZMA_DIC_MIN))?;
         let mut p = Lzma2Decoder {
             frame: Lzma2Frame::new(),
-            decoder: LzmaDec::new_probs_only(prop)?,
+            decoder: LzmaDec::new_probs_only(Self::capped_props(dict_prop, u32::MAX)?)?,
+        };
+        p.reset();
+        Ok(p)
+    }
+
+    /// As [`Lzma2Decoder::new_probs_only`], on another decoder's probability
+    /// table: [`Lzma2Decoder::into_buffers`] hands it on.
+    #[cfg(feature = "std")]
+    pub(crate) fn used_probs_only(
+        dict_prop: u8,
+        probs: alloc::vec::Vec<u16>,
+    ) -> Result<Self, Error> {
+        let mut p = Lzma2Decoder {
+            frame: Lzma2Frame::new(),
+            decoder: LzmaDec::used_probs_only(Self::capped_props(dict_prop, u32::MAX)?, probs)?,
         };
         p.reset();
         Ok(p)

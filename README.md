@@ -38,6 +38,8 @@ fn main() -> std::io::Result<()> {
 Two more readers cover the other common cases:
 
 - `xz::XzParallelReader` decodes a file you can seek in on several threads.
+  `with_source` takes one that can be read at any offset, and then each thread
+  reads the blocks it decodes.
 - `xz::XzAdaptiveDecoder` decodes a file that is still arriving: feed it input
   as it lands and collect the output as it is produced.
 

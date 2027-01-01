@@ -13,7 +13,7 @@ use crate::window::WindowBacking;
 
 /// Input buffer size for the adapters. Large enough that the per-call overhead
 /// of the decoder entry point disappears against the work it does.
-const IN_BUF_SIZE: usize = 1 << 16;
+pub(crate) const IN_BUF_SIZE: usize = 1 << 16;
 
 fn to_io(e: Error) -> io::Error {
     e.into()
@@ -29,8 +29,8 @@ fn refuse_over_ceiling(window: &WindowBacking, size: usize) -> io::Result<()> {
     }
 }
 
-/// The buffers of a finished [`LzmaReader`] or [`Lzma2Reader`], for the next
-/// one.
+/// The buffers of a finished [`LzmaReader`], [`Lzma2Reader`] or
+/// [`XzReader`](crate::XzReader), for the next one.
 ///
 /// A reader allocates a dictionary, a probability table and a 64 KiB input
 /// buffer. A caller decoding many short streams, as a container of small
@@ -53,16 +53,16 @@ fn refuse_over_ceiling(window: &WindowBacking, size: usize) -> io::Result<()> {
 /// # Ok::<(), std::io::Error>(())
 /// ```
 ///
-/// Either kind of reader takes what either kind left, whatever its
+/// Any of these readers takes what any of them left, whatever its
 /// properties were and however its decode ended. The output and the errors
 /// are those of a reader with new buffers: nothing an earlier stream left in
 /// them can be read through a later one. The bytes do stay in memory until
 /// they are overwritten or this is dropped.
 #[derive(Default)]
 pub struct ReaderMemory {
-    dic: Vec<u8>,
-    probs: Vec<u16>,
-    input: Box<[u8]>,
+    pub(crate) dic: Vec<u8>,
+    pub(crate) probs: Vec<u16>,
+    pub(crate) input: Box<[u8]>,
 }
 
 impl core::fmt::Debug for ReaderMemory {

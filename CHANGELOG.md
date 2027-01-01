@@ -36,6 +36,28 @@ window while compressing it, where `encode_mt` first copies the whole block.
 The output is that of `encode_to_vec`. `mem_usage_per_thread_at` is the memory
 estimate for it, and `take_read_error` hands back the source's own error.
 
+The xz decoders carry their buffers from block to block. `XzReader` keeps its
+dictionary and probability table across blocks and streams, releasing a
+dictionary larger than `XzOptions::memory_limit`, and the block workers keep
+their probability tables. `XzReader::with_memory` and `into_memory` hand a
+`ReaderMemory` on to another reader, as `Lzma2Reader` and `LzmaReader` do.
+
+`XzParallelReader::with_source` decodes an `.xz` file in a range of a source
+that can be read at any offset. Each worker reads its own block, at most
+256 KiB at a time, so no packed block is held, and a memory limit admits
+threads by that. The output and the format errors are those of
+`with_options`.
+
+`XzEncoder::encode_at` writes a range of a source that can be read at any
+offset as a whole `.xz` stream. Each block thread reads its own block through
+the match finder's window where that is estimated to take less memory than
+holding a copy of the block, and the blocks are copied otherwise and with
+filters. The output is that of `push` and `finish`. `take_read_error` hands
+back the source's own error.
+
+`encode_xz` and `encode_xz_mt` compress unfiltered blocks from the caller's
+slice instead of copying each one first. The output is unchanged.
+
 ## 0.12.6 - 2026-12-26
 
 Use crc-turbo 2 for CRC-32 and CRC-64/XZ, including its vector path for long

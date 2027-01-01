@@ -121,7 +121,10 @@ updates its entry in the same commit; a new surface lands with one.
   reach the decode loops holding an earlier stream's contents and may be
   longer than the stream needs: the `reader::reuse_tests::` cases decode on
   buffers filled with non-zero garbage and compare with new ones, and the
-  `decode_reused` fuzz target does the same for arbitrary streams.
+  `decode_reused` fuzz target does the same for arbitrary streams. The xz
+  decoders keep these buffers between blocks as well:
+  `tests/xz_at.rs::a_reader_on_kept_memory_reads_the_same_file` compares them
+  with new ones across block sizes, filters and damaged files.
 - Shared finder storage and borrowed direct-input lifetime/ownership in
   `run_block`: `a_direct_block_is_read_as_the_copied_window_is` in
   `src/enc/lz_find_mt.rs`, native and Miri; native producer panic,
