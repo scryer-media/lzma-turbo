@@ -8,12 +8,20 @@ name: fuzz
 # CI calls this for a short run on every change; the schedule
 # runs it for half an hour a night on both architectures that carry an
 # assembly loop.
+#
+# A failing run says only which targets failed: the inputs and the trace are
+# kept as an artifact, encrypted (.github/scripts/run-fuzz.sh). A pull request
+# from a fork gets no secrets, so its failing inputs are not kept.
 on:
   workflow_call:
     inputs:
       seconds:
         type: number
         required: true
+    secrets:
+      FUZZ_AGE_RECIPIENT:
+        description: The age public key failing inputs are encrypted to
+        required: false
   workflow_dispatch:
     inputs:
       seconds:
@@ -59,22 +67,29 @@ jobs:
       - name: Build JWasm for the SDK's x86 assembly
         if: matrix.platform == 'linux-x86_64'
         run: echo "LZMA_ORACLE_ASSEMBLER=$(cargo "+$FUZZ_TOOLCHAIN" xtask jwasm "$RUNNER_TEMP/jwasm")" >> "$GITHUB_ENV"
+      - name: Install age
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age
       - name: Fuzz
         env:
+          PLATFORM: ${{ matrix.platform }}
           LZMA_ORACLE_REQUIRE_ASM: "1"
           # And the encoder oracle `encode_differential` compares against: a
           # missing SDK would leave that target fuzzing nothing at all.
           LZMA_ENCODER_ORACLE_REQUIRE: "1"
           SECONDS_TO_RUN: ${{ inputs.seconds || 1800 }}
+          FUZZ_AGE_RECIPIENT: ${{ secrets.FUZZ_AGE_RECIPIENT }}
+          FUZZ_RETAIN_DIR: ${{ runner.temp }}/fuzz-failure
         run: |
           LZMA_SDK="$RUNNER_TEMP/lzma-sdk" \
+            .github/scripts/run-fuzz.sh "$PLATFORM" "$RUNNER_TEMP/fuzz/artifacts" \
             cargo "+$FUZZ_TOOLCHAIN" xtask fuzz "$SECONDS_TO_RUN" "$RUNNER_TEMP/fuzz"
-      # One directory for every target's findings, so this step does not need
-      # to know which one found something.
-      - name: Keep the failing input
-        if: failure()
+      - name: Keep the encrypted failure
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: fuzz-findings-${{ matrix.platform }}
-          path: ${{ runner.temp }}/fuzz/artifacts
+          name: fuzz-failure-${{ matrix.platform }}
+          path: ${{ runner.temp }}/fuzz-failure
           if-no-files-found: ignore
+          retention-days: 90

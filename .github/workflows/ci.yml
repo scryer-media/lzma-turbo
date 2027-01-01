@@ -1095,6 +1095,8 @@ jobs:
     uses: ./.github/workflows/fuzz.yml
     with:
       seconds: 120
+    secrets:
+      FUZZ_AGE_RECIPIENT: ${{ secrets.FUZZ_AGE_RECIPIENT }}
 
   # Android is its own `target_os`, so a gate that names only Linux leaves it
   # out. Compile-only: nothing here runs on a device.
