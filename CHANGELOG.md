@@ -8,7 +8,7 @@ marker fix for chunked input reported in
 Vector generation verifies both the CLI and liblzma versions and ignores
 per-user XZ options so local settings cannot change the committed fixtures.
 
-## 0.12.7 - unreleased
+## 0.12.7
 
 `ReaderMemory` carries the dictionary, the probability table and the input
 buffer of a finished `Lzma2Reader` or `LzmaReader` to the next one, for

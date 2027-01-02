@@ -19,6 +19,45 @@ env:
   RUST_TOOLCHAIN: 1.97.1
 
 jobs:
+  # Whether the change touches anything the lanes below build or test. A
+  # change to Markdown other than `README.md`, or to a licence file, does
+  # not, and those lanes are skipped for it. A run started by hand checks
+  # everything, as does a change whose base is not in the checkout.
+  changes:
+    name: changes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.changed.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: changed
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BASE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          case "$EVENT" in
+            pull_request) base="$PR_BASE" ;;
+            push) base="$PUSH_BASE" ;;
+            *) base="" ;;
+          esac
+          code=true
+          if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            files="$(git diff --name-only "$base" "$HEAD_SHA")"
+            echo "$files"
+            if [ -n "$files" ] && ! echo "$files" | grep -Evq '(^|/)LICENSE[^/]*$|\.md$' \
+              && ! echo "$files" | grep -Fxq README.md; then
+              code=false
+            fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   hygiene:
     name: hygiene
     runs-on: ubuntu-26.04
@@ -89,6 +128,8 @@ jobs:
 
   fmt:
     name: fmt
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -106,6 +147,8 @@ jobs:
   # only compiles on macOS or Windows is invisible to a Linux run.
   clippy:
     name: clippy-${{ matrix.platform }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -130,6 +173,8 @@ jobs:
 
   docs:
     name: docs
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     env:
@@ -145,6 +190,8 @@ jobs:
 
   test:
     name: test-${{ matrix.platform }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
@@ -241,6 +288,8 @@ jobs:
   # neither. Rosetta 2 is part of the runner image.
   rosetta:
     name: rosetta-x86_64-macos
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -260,6 +309,8 @@ jobs:
 
   wasm:
     name: wasm-${{ matrix.lane }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
@@ -333,6 +384,8 @@ jobs:
   # place wasmtime is compiled; its clippy runs here for the same reason.
   wasm-conformance:
     name: wasm-conformance
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -371,6 +424,8 @@ jobs:
   # Emscripten module do not link.
   wasm-portable:
     name: wasm-portable
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     env:
@@ -488,6 +543,8 @@ jobs:
 
   msrv:
     name: msrv
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
@@ -508,6 +565,8 @@ jobs:
 
   package:
     name: package
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
@@ -539,6 +598,8 @@ jobs:
   # See docs/asm-trust.md.
   asm-provenance:
     name: asm-provenance-${{ matrix.platform }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
@@ -609,6 +670,8 @@ jobs:
   # compares three decoders; everywhere else the build must have all four.
   sdk-oracle:
     name: sdk-oracle-${{ matrix.platform }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
@@ -670,6 +733,8 @@ jobs:
   # the encoder suites on Linux.
   memory-safety:
     name: memory-safety-${{ matrix.platform }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
     # Longer than the other trust jobs on purpose: memcheck costs a large
     # constant factor, and the encoder lanes below are inside it. The corpus
@@ -756,6 +821,8 @@ jobs:
   # positives. The nightly is pinned exactly as fuzz.yml pins its own.
   thread-sanitizer:
     name: thread-sanitizer
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     env:
@@ -820,6 +887,8 @@ jobs:
   # sweep keeps the full selection, including native-only tests.
   unchecked-kernel-miri-plan:
     name: unchecked-kernel-miri-plan
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     outputs:
@@ -921,8 +990,8 @@ jobs:
   # any shard fails, is cancelled, or is skipped.
   unchecked-kernel-miri:
     name: unchecked-kernel-miri
-    if: always()
-    needs: [unchecked-kernel-miri-plan, unchecked-kernel-miri-tests]
+    if: always() && needs.changes.outputs.code == 'true'
+    needs: [changes, unchecked-kernel-miri-plan, unchecked-kernel-miri-tests]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -939,6 +1008,8 @@ jobs:
   # that file does not explain does not get in.
   vectors:
     name: vectors
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
@@ -961,6 +1032,8 @@ jobs:
   # checked file by file against tests/xz-utils.manifest, through every reader.
   xz-utils-suite:
     name: xz-utils-suite-${{ matrix.platform }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
@@ -995,6 +1068,8 @@ jobs:
 
   encoder-parity:
     name: encoder-parity-${{ matrix.platform }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
@@ -1071,6 +1146,8 @@ jobs:
   # every one of them and runs none, in a couple of minutes.
   fuzz-check:
     name: fuzz-check
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     env:
@@ -1100,6 +1177,8 @@ jobs:
         run: LZMA_SDK="$RUNNER_TEMP/lzma-sdk" cargo xtask fuzz-check
 
   fuzz-differential:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     uses: ./.github/workflows/fuzz.yml
     with:
       seconds: 120
@@ -1110,6 +1189,8 @@ jobs:
   # out. Compile-only: nothing here runs on a device.
   check-android:
     name: check-${{ matrix.target }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
@@ -1150,15 +1231,23 @@ jobs:
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, test, rosetta, wasm, wasm-conformance, wasm-portable, msrv, package, asm-provenance, sdk-oracle, memory-safety, thread-sanitizer, unchecked-kernel-miri, vectors, xz-utils-suite, encoder-parity, fuzz-check, fuzz-differential, check-android]
+    needs: [changes, hygiene, fmt, clippy, docs, test, rosetta, wasm, wasm-conformance, wasm-portable, msrv, package, asm-provenance, sdk-oracle, memory-safety, thread-sanitizer, unchecked-kernel-miri, vectors, xz-utils-suite, encoder-parity, fuzz-check, fuzz-differential, check-android]
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
+      # A lane may be skipped only when `changes` said there is nothing for
+      # it to check.
       - name: Fail if any required lane failed
         env:
           RESULTS: ${{ toJSON(needs) }}
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
         run: |
           echo "$RESULTS"
+          test "$CHANGES" = success
           if echo "$RESULTS" | grep -Eq '"result": *"(failure|cancelled)"'; then
+            exit 1
+          fi
+          if [ "$CODE" != false ] && echo "$RESULTS" | grep -Eq '"result": *"skipped"'; then
             exit 1
           fi

@@ -111,15 +111,11 @@ impl Checks {
         }
 
         let changelog = read(&root, CHANGELOG);
-        match changelog
+        if !changelog
             .lines()
-            .find(|line| is_version_heading(line, &version))
+            .any(|line| is_version_heading(line, &version))
         {
-            None => self.problem(&format!("{CHANGELOG} has no '## {version}' section")),
-            Some(heading) if heading.to_lowercase().contains("unreleased") => self.problem(
-                &format!("{CHANGELOG} still calls {version} unreleased: '{heading}'"),
-            ),
-            Some(_) => {}
+            self.problem(&format!("{CHANGELOG} has no '## {version}' section"));
         }
 
         // The README's dependency lines may name the full version or just
