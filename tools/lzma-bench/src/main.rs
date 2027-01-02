@@ -101,6 +101,7 @@ fn main() {
     let mut shot_encode = false;
     let mut shot_verify = false;
     let mut shot_memory_limit = u64::MAX;
+    let mut shot_repeat = 100usize;
     let mut shot_out: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
@@ -157,6 +158,12 @@ fn main() {
                     .and_then(|v| parse_bytes(&v))
                     .unwrap_or_else(|| fail("--memory-limit needs a size"));
             }
+            "--repeat" => {
+                shot_repeat = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| fail("--repeat needs a count"));
+            }
             "--portable" => portable = true,
             "--index" => index = true,
             "--checksum" => {
@@ -197,6 +204,7 @@ fn main() {
             encode: shot_encode,
             verify: shot_verify,
             memory_limit: shot_memory_limit,
+            repeat: shot_repeat,
             out: shot_out,
         };
         std::process::exit(shot::run(&shot, files.first().map(PathBuf::as_path)));

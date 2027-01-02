@@ -30,6 +30,10 @@ use crate::xz::vli;
 use super::lzma2_enc::Lzma2Encoder;
 use super::pipe::Lzma2Pipe;
 use super::props::LzmaEncProps;
+#[cfg(feature = "std")]
+use super::stream::{AtInput, AtStream, SeqInStream, SeqOutStream};
+#[cfg(feature = "std")]
+use crate::mt::ReadAt;
 
 /// The default block size: what one block may decode to before the writer
 /// starts another.
@@ -234,7 +238,32 @@ pub struct XzEncoder {
     /// across batches — the dictionary and hash tables are the expensive part.
     #[cfg(feature = "std")]
     pool: Vec<(Lzma2Encoder, Vec<u8>)>,
+    /// The source's own error behind the [`Error::Read`] that
+    /// [`XzEncoder::encode_at`] failed with. `AssertUnwindSafe` keeps the
+    /// encoder's auto traits: it is only held and handed back.
+    #[cfg(feature = "std")]
+    read_err: core::panic::AssertUnwindSafe<Option<std::io::Error>>,
 }
+
+/// Why a block read by position did not compress, with the source's own error
+/// if that is why.
+#[cfg(feature = "std")]
+struct AtError {
+    err: Error,
+    source: Option<std::io::Error>,
+}
+
+#[cfg(feature = "std")]
+impl From<Error> for AtError {
+    fn from(err: Error) -> Self {
+        AtError { err, source: None }
+    }
+}
+
+/// The most input [`XzEncoder::encode_at`] reads at once where it reads for
+/// the writer rather than for a match finder.
+#[cfg(feature = "std")]
+const AT_PIECE: usize = 1 << 16;
 
 impl XzEncoder {
     /// A writer for a single stream with the given LZMA2 settings.
@@ -270,6 +299,8 @@ impl XzEncoder {
             spares: Vec::new(),
             #[cfg(feature = "std")]
             pool: Vec::new(),
+            #[cfg(feature = "std")]
+            read_err: core::panic::AssertUnwindSafe(None),
         };
         enc.write_stream_header();
         Ok(enc)
@@ -342,6 +373,11 @@ impl XzEncoder {
 
     /// Whether any input has gone in.
     fn started(&self) -> bool {
+        // A whole block waiting for its batch is in none of the others.
+        #[cfg(feature = "std")]
+        if !self.queue.is_empty() {
+            return true;
+        }
         !self.records.is_empty() || !self.pending.is_empty() || self.stream.is_some()
     }
 
@@ -530,7 +566,7 @@ impl XzEncoder {
     /// copying a batch into an aggregate output allocation.
     fn block_ready_to(&mut self, out: &mut impl super::stream::SeqOutStream) -> Result<(), Error> {
         #[cfg(feature = "std")]
-        if self.threads > 1 {
+        if self.batches() {
             if self.queue_pending()? {
                 self.flush_queue_to(out)?;
             }
@@ -547,7 +583,7 @@ impl XzEncoder {
     /// it for the next parallel batch.
     fn block_ready(&mut self) -> Result<(), Error> {
         #[cfg(feature = "std")]
-        if self.threads > 1 {
+        if self.batches() {
             if self.queue_pending()? {
                 self.flush_queue()?;
             }
@@ -555,6 +591,12 @@ impl XzEncoder {
             return Ok(());
         }
         self.emit_block()
+    }
+
+    /// Whether blocks are queued and compressed in parallel batches.
+    #[cfg(feature = "std")]
+    fn batches(&self) -> bool {
+        self.threads > 1 && crate::mt::can_start_threads()
     }
 
     /// Queues [`XzEncoder::pending`] for the next parallel batch; `true` once
@@ -601,34 +643,46 @@ impl XzEncoder {
     /// not depend on which thread produced it or on what came before.
     #[cfg(feature = "std")]
     fn compress_queue(&mut self) -> Result<Vec<Result<Block, Error>>, Error> {
-        if self.queue.is_empty() {
+        let (check, dict_prop) = (self.check, self.dict_prop);
+        let filters = core::mem::take(&mut self.filters);
+        let queue = core::mem::take(&mut self.queue);
+        let done = self.compress_batch(queue, |enc, data, packed| {
+            compress_block(enc, check, &filters, dict_prop, data, packed)
+        });
+        self.filters = filters;
+        done
+    }
+
+    /// Runs `compress` over every job at once, each on a thread and with an
+    /// encoder and an output buffer of its own.
+    #[cfg(feature = "std")]
+    fn compress_batch<J: Send, E: From<Error> + Send>(
+        &mut self,
+        jobs: Vec<J>,
+        compress: impl Fn(&mut Lzma2Encoder, J, Vec<u8>) -> Result<Block, E> + Sync,
+    ) -> Result<Vec<Result<Block, E>>, Error> {
+        if jobs.is_empty() {
             return Ok(Vec::new());
         }
-        let dict_prop = self.dict_prop;
-        let want = self.queue.len();
+        let want = jobs.len();
         while self.pool.len() < want {
             self.pool.try_reserve(1).map_err(|_| Error::Alloc)?;
             let enc = Lzma2Encoder::new(&self.props)?;
             self.pool.push((enc, Vec::new()));
         }
 
-        let (check, filters) = (self.check, &self.filters);
-        let queue = core::mem::take(&mut self.queue);
-        let mut done: Vec<Result<Block, Error>> = Vec::new();
+        let compress = &compress;
+        let mut done: Vec<Result<Block, E>> = Vec::new();
         done.try_reserve_exact(want).map_err(|_| Error::Alloc)?;
 
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(want);
-            for ((enc, packed), data) in self.pool.iter_mut().zip(queue) {
+            for ((enc, packed), job) in self.pool.iter_mut().zip(jobs) {
                 let packed = core::mem::take(packed);
-                handles.push(
-                    scope.spawn(move || {
-                        compress_block(enc, check, filters, dict_prop, data, packed)
-                    }),
-                );
+                handles.push(scope.spawn(move || compress(enc, job, packed)));
             }
             for h in handles {
-                done.push(h.join().unwrap_or(Err(Error::InternalFailure)));
+                done.push(h.join().unwrap_or(Err(Error::InternalFailure.into())));
             }
         });
 
@@ -638,6 +692,12 @@ impl XzEncoder {
     #[cfg(feature = "std")]
     fn flush_queue(&mut self) -> Result<(), Error> {
         let done = self.compress_queue()?;
+        self.append_batch(done)
+    }
+
+    /// Appends a finished batch to the output, in order.
+    #[cfg(feature = "std")]
+    fn append_batch(&mut self, done: Vec<Result<Block, Error>>) -> Result<(), Error> {
         let want = done.len();
         let total = done
             .iter()
@@ -666,6 +726,211 @@ impl XzEncoder {
         for (index, block) in done.into_iter().enumerate() {
             self.pool[index].1 = self.append_block_to(block?, out)?;
             self.spares.push(core::mem::take(&mut self.spare));
+        }
+        Ok(())
+    }
+
+    /// Writes the `len` bytes at `offset` in `source` as the whole `.xz`
+    /// stream, into `out`: everything from the stream header, if it has not
+    /// been taken yet, to the footer.
+    ///
+    /// The bytes are those [`XzEncoder::push`] and [`XzEncoder::finish`]
+    /// write for the same input and settings. What differs is what is held.
+    /// Pushed input is copied into a buffer a block long, one for each of
+    /// [`XzEncoder::set_threads`]. Here each block thread can read its block
+    /// while it compresses it, through the match finder's window, whose
+    /// length follows the dictionary and not the block. That is done where
+    /// it is estimated to take less memory than the copy, which for a block
+    /// not much longer than the dictionary it need not be, and where there is
+    /// no filter chain; otherwise the blocks are read whole as they would be pushed. A
+    /// caller whose input is already in memory as one slice should give
+    /// [`encode_xz_mt`] that instead.
+    ///
+    /// `source` may be read from several threads at once. Each byte of the
+    /// range is read once, and the bytes of one block in order. `out` is
+    /// written from this thread only, in order, a batch of blocks at a time.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Param`] if the stream has been started or finished or if
+    /// `offset + len` overflows, [`Error::Truncated`] if the source ends
+    /// inside the range, [`Error::Read`] if it fails, with its own error left
+    /// for [`XzEncoder::take_read_error`], whatever `out` returns, or
+    /// [`Error::Alloc`]. After an error past the first of these the stream
+    /// cannot be continued: what is in `out` is not a whole one.
+    #[cfg(feature = "std")]
+    pub fn encode_at<S: ReadAt + Sync + ?Sized, W: SeqOutStream>(
+        &mut self,
+        source: &S,
+        offset: u64,
+        len: u64,
+        out: &mut W,
+    ) -> Result<(), Error> {
+        self.read_err.0 = None;
+        if self.finished || self.started() || offset.checked_add(len).is_none() {
+            return Err(Error::Param);
+        }
+        let source = super::lzma2_enc::ByRef(source);
+        let res = self.encode_range(&source, offset, len, out);
+        res.map_err(|AtError { err, source }| {
+            self.finished = true;
+            self.read_err.0 = source;
+            err
+        })
+    }
+
+    /// The source's own error behind the [`Error::Read`] that
+    /// [`XzEncoder::encode_at`] failed with, once; `None` after any other
+    /// result, or when it has been taken.
+    #[cfg(feature = "std")]
+    pub fn take_read_error(&mut self) -> Option<std::io::Error> {
+        self.read_err.0.take()
+    }
+
+    #[cfg(feature = "std")]
+    fn encode_range(
+        &mut self,
+        source: &(dyn ReadAt + Sync),
+        offset: u64,
+        len: u64,
+        out: &mut impl SeqOutStream,
+    ) -> Result<(), AtError> {
+        // One block for everything is written as it arrives, its input held
+        // only up to the dictionary: nothing would be saved.
+        let whole = self.block_size == DEFAULT_BLOCK_SIZE;
+        if !whole
+            && self.filters.is_empty()
+            && let Some(lzma2) = &mut self.lzma2
+            && lzma2.solid_at_is_smaller(self.block_size.min(len))
+        {
+            self.encode_blocks_at(source, offset, len, out)?;
+            return Ok(self.finish_to(out)?);
+        }
+        let input = AtInput::new(source, offset, len);
+        let res = {
+            let mut stream = input.block(0, len);
+            if whole {
+                self.push_pieces(&mut stream, out)
+            } else {
+                self.push_blocks(&mut stream, out)
+            }
+        };
+        match (res, input.into_stop()) {
+            (Err(_), Some((err, source))) => return Err(AtError { err, source }),
+            (res, _) => res?,
+        }
+        Ok(self.finish_to(out)?)
+    }
+
+    /// Pushes what is left of `stream`, a piece at a time.
+    #[cfg(feature = "std")]
+    fn push_pieces(
+        &mut self,
+        stream: &mut AtStream<'_>,
+        out: &mut impl SeqOutStream,
+    ) -> Result<(), Error> {
+        let mut piece = alloc::vec![0u8; AT_PIECE];
+        while stream.left != 0 {
+            let n = stream.read(&mut piece)?;
+            self.push_to(&piece[..n], out)?;
+        }
+        Ok(())
+    }
+
+    /// As pushing what is left of `stream`, read into the block buffers
+    /// themselves.
+    #[cfg(feature = "std")]
+    fn push_blocks(
+        &mut self,
+        stream: &mut AtStream<'_>,
+        out: &mut impl SeqOutStream,
+    ) -> Result<(), Error> {
+        out.write(&self.out)?;
+        self.out.clear();
+        while stream.left != 0 {
+            let want =
+                usize::try_from(self.block_size.min(stream.left)).map_err(|_| Error::Alloc)?;
+            self.reserve_pending(want, self.block_size)?;
+            self.pending.resize(want, 0);
+            let mut filled = 0;
+            while filled < want {
+                filled += stream.read(&mut self.pending[filled..])?;
+            }
+            if want as u64 == self.block_size {
+                self.block_ready_to(out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every block of the range, each read by the thread that compresses it.
+    #[cfg(feature = "std")]
+    fn encode_blocks_at(
+        &mut self,
+        source: &(dyn ReadAt + Sync),
+        offset: u64,
+        len: u64,
+        out: &mut impl SeqOutStream,
+    ) -> Result<(), AtError> {
+        out.write(&self.out)?;
+        self.out.clear();
+        let (check, dict_prop, block_size) = (self.check, self.dict_prop, self.block_size);
+        let block_at = |at: u64| AtInput::new(source, offset + at, block_size.min(len - at));
+        let mut at = 0;
+        if !self.batches() || len <= block_size {
+            let mut packed = Vec::new();
+            while at < len {
+                let input = block_at(at);
+                at += input.len;
+                let lzma2 = self.lzma2.as_mut().ok_or(Error::InternalFailure)?;
+                let block = compress_at(lzma2, check, dict_prop, input, packed)?;
+                packed = self.append_block_to(block, out)?;
+            }
+            return Ok(());
+        }
+        while at < len {
+            // Only as many as there are blocks, whatever the thread count.
+            let batch = self
+                .threads
+                .min(usize::try_from((len - at).div_ceil(block_size)).unwrap_or(usize::MAX));
+            let mut jobs = Vec::new();
+            jobs.try_reserve_exact(batch).map_err(|_| Error::Alloc)?;
+            for _ in 0..batch {
+                let input = block_at(at);
+                at += input.len;
+                jobs.push(input);
+            }
+            let done = self.compress_batch(jobs, |enc, input, packed| {
+                compress_at(enc, check, dict_prop, input, packed)
+            })?;
+            for (index, block) in done.into_iter().enumerate() {
+                self.pool[index].1 = self.append_block_to(block?, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// As [`XzEncoder::push`] of the whole input without filters, whose
+    /// blocks are compressed where they are instead of copied first.
+    fn push_slice(&mut self, src: &[u8]) -> Result<(), Error> {
+        let (check, dict_prop) = (self.check, self.dict_prop);
+        let block_size = usize::try_from(self.block_size).unwrap_or(usize::MAX);
+        #[cfg(feature = "std")]
+        if self.batches() && src.len() > block_size {
+            for batch in src.chunks(block_size.saturating_mul(self.threads)) {
+                let done = self
+                    .compress_batch(batch.chunks(block_size).collect(), |enc, data, packed| {
+                        compress_slice(enc, check, dict_prop, data, packed)
+                    })?;
+                self.append_batch(done)?;
+            }
+            return Ok(());
+        }
+        let mut packed = Vec::new();
+        for data in src.chunks(block_size) {
+            let lzma2 = self.lzma2.as_mut().ok_or(Error::InternalFailure)?;
+            let block = compress_slice(lzma2, check, dict_prop, data, packed)?;
+            packed = self.append_block(block)?;
         }
         Ok(())
     }
@@ -980,19 +1245,93 @@ fn compress_block(
         convs.encode_in_place(&mut data);
     }
 
-    lzma2.set_data_size(uncompressed);
-    #[cfg(feature = "std")]
-    let (compressed, packed_size) = lzma2.encode_solid_reusing(&data, packed)?;
-    #[cfg(not(feature = "std"))]
-    let (compressed, packed_size) = {
-        drop(packed);
-        let compressed = lzma2.encode_to_vec(&data)?;
-        let packed_size = compressed.len();
-        (compressed, packed_size)
-    };
+    let (compressed, packed_size) = compress_data(lzma2, &data, packed)?;
+    let sizes = (packed_size, uncompressed);
+    whole_block(filters, dict_prop, compressed, sizes, check_bytes, data)
+}
 
+/// As [`compress_block`], for a block no filter changes, which is then
+/// compressed where it is.
+fn compress_slice(
+    lzma2: &mut Lzma2Encoder,
+    check: CheckType,
+    dict_prop: u8,
+    data: &[u8],
+    packed: Vec<u8>,
+) -> Result<Block, Error> {
+    let mut check_bytes = Vec::new();
+    compute_check(check, data, &mut check_bytes)?;
+    let (compressed, packed_size) = compress_data(lzma2, data, packed)?;
+    let sizes = (packed_size, data.len() as u64);
+    whole_block(&[], dict_prop, compressed, sizes, check_bytes, Vec::new())
+}
+
+/// As [`compress_slice`], for the whole of `input`, read as it is compressed.
+#[cfg(feature = "std")]
+fn compress_at(
+    lzma2: &mut Lzma2Encoder,
+    check: CheckType,
+    dict_prop: u8,
+    input: AtInput<'_>,
+    packed: Vec<u8>,
+) -> Result<Block, AtError> {
+    let compress = || -> Result<Block, Error> {
+        // The match finder is shown every byte once and in order, and so is
+        // the check.
+        let mut running = RunningCheck::new(check)?;
+        let mut tap = |data: &[u8]| running.update(data);
+        let mut stream = input.block(0, input.len);
+        stream.tap = Some(&mut tap);
+        lzma2.set_data_size(input.len);
+        let (compressed, packed_size) = lzma2.encode_solid_at(&mut stream, packed)?;
+        if stream.left != 0 {
+            return Err(Error::InternalFailure);
+        }
+        let mut check_bytes = Vec::new();
+        running.finish(&mut check_bytes);
+        let sizes = (packed_size, input.len);
+        whole_block(&[], dict_prop, compressed, sizes, check_bytes, Vec::new())
+    };
+    let res = compress();
+    // A match finder reports any failure of its input as a failed read; what
+    // it was is what the input kept.
+    match (res, input.into_stop()) {
+        (Err(_), Some((err, source))) => Err(AtError { err, source }),
+        (res, _) => res.map_err(AtError::from),
+    }
+}
+
+/// One block's LZMA2 data, in the first bytes of the buffer returned.
+fn compress_data(
+    lzma2: &mut Lzma2Encoder,
+    data: &[u8],
+    packed: Vec<u8>,
+) -> Result<(Vec<u8>, usize), Error> {
+    lzma2.set_data_size(data.len() as u64);
+    #[cfg(feature = "std")]
+    {
+        lzma2.encode_solid_reusing(data, packed)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        drop(packed);
+        let compressed = lzma2.encode_to_vec(data)?;
+        let packed_size = compressed.len();
+        Ok((compressed, packed_size))
+    }
+}
+
+/// A block with the header its data's `(packed, uncompressed)` sizes give it.
+fn whole_block(
+    filters: &[FilterFlags],
+    dict_prop: u8,
+    compressed: Vec<u8>,
+    (packed_size, uncompressed): (usize, u64),
+    check_bytes: Vec<u8>,
+    data: Vec<u8>,
+) -> Result<Block, Error> {
     let header = block_header(filters, dict_prop, Some((packed_size as u64, uncompressed)))?;
-    let unpadded = header.len() + packed_size + check_size(check);
+    let unpadded = header.len() + packed_size + check_bytes.len();
     Ok(Block {
         header,
         compressed,
@@ -1130,7 +1469,15 @@ pub fn encode_xz_mt(
     // The whole input is in memory already, so the solid block is compressed
     // from it with its sizes known, and declares them, rather than streamed.
     enc.may_stream = false;
-    enc.push(src)?;
+    #[cfg(feature = "kernel-ab")]
+    let in_place = crate::kernel_ab::xz_slice_in_place();
+    #[cfg(not(feature = "kernel-ab"))]
+    let in_place = true;
+    if filters.is_empty() && in_place {
+        enc.push_slice(src)?;
+    } else {
+        enc.push(src)?;
+    }
     enc.finish()?;
     Ok(enc.take_output())
 }

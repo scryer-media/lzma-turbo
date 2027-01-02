@@ -15,6 +15,7 @@
 //! decode failing halfway through.
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -23,10 +24,12 @@ use super::block::{BlockHeader, MAX_BLOCK_HEADER_SIZE, header_size_from_first_by
 use super::check::BlockCheck;
 use super::error::{XzError, XzErrorKind, XzResult};
 use super::index::{MetaBudget, XzStreamIndex, stream_table_charged};
-use super::pool::{XzDone, XzJob, XzPool};
-use super::reader::XzReader;
+use super::pool::{BlockFail, PIECE, XzDone, XzJob, XzPool};
+use super::reader::{Failed, XzReader};
+use super::source::XzSource;
 use super::stream::CheckType;
 use crate::buffer::DicBuf;
+use crate::mt::ReadAt;
 
 /// What a worker costs besides its buffers: the LZMA2 probability table, which
 /// is `1846 + (0x300 << (lc + lp))` sixteen-bit entries at the maximum
@@ -55,7 +58,9 @@ struct Plan {
 /// to workers, and reassembles the output in order.
 ///
 /// The source has to be `Read + Seek`, but not `Send`: it is only ever read on
-/// the caller's own thread.
+/// the caller's own thread. [`XzParallelReader::with_source`] takes one that
+/// can be read at any offset from any thread instead, and then each worker
+/// reads the block it decodes, in pieces, so no block is in memory packed.
 ///
 /// When the decode comes down to one thread - asked for, all the memory limit
 /// affords, or a file of one block - it runs as [`super::XzReader`] does, in
@@ -98,6 +103,8 @@ pub struct XzParallelReader<R: Read + Seek> {
     /// The source, while blocks are read from it here. A serial decode owns
     /// it instead.
     src: Option<R>,
+    /// The source again, for the workers to read their own blocks from.
+    at: Option<XzSource>,
     /// The decode, when one thread runs it as [`XzReader`] does.
     serial: Option<Box<XzReader<R>>>,
     opts: XzOptions,
@@ -115,13 +122,17 @@ pub struct XzParallelReader<R: Read + Seek> {
     current: Option<(DicBuf, usize, usize)>,
     spare_out: Vec<Vec<u8>>,
     spare_in: Vec<Vec<u8>>,
+    /// The probability table a one-thread held decode carries from block to
+    /// block.
+    probs: Vec<u16>,
     checks: Vec<BlockCheck>,
     total_out: u64,
     per_worker: u64,
     /// The malformed-stream error that stopped delivery. Every later read
     /// returns it again: a clean end after a failure would read as a whole
-    /// file to a caller that retries.
-    failed: Option<XzError>,
+    /// file to a caller that retries. A source read by the workers latches
+    /// its own errors here too: the block that failed has left the queue.
+    failed: Option<Failed>,
 }
 
 impl<R: Read + Seek> XzParallelReader<R> {
@@ -142,7 +153,12 @@ impl<R: Read + Seek> XzParallelReader<R> {
     /// As [`XzParallelReader::new`], plus [`XzErrorKind::TooMuchOutput`] if
     /// the index says the file decodes to more than the caller allows - which
     /// is known here, before anything is decoded.
-    pub fn with_options(mut src: R, opts: XzOptions) -> XzResult<Self> {
+    pub fn with_options(src: R, opts: XzOptions) -> XzResult<Self> {
+        Self::build(src, None, opts)
+    }
+
+    /// `at`, when the workers are to read their own blocks, is `src` again.
+    fn build(mut src: R, at: Option<XzSource>, opts: XzOptions) -> XzResult<Self> {
         // The indexes and the block plan built from them are charged to one
         // running total against the memory limit, as they are allocated.
         let mut budget = MetaBudget::new(opts.memory_limit);
@@ -158,6 +174,11 @@ impl<R: Read + Seek> XzParallelReader<R> {
             .max()
             .unwrap_or(0);
         let largest_in = blocks.iter().map(|b| b.padded_size).max().unwrap_or(0);
+        // A worker that reads its own block holds one piece of it at a time.
+        let largest_in = match at {
+            Some(_) => largest_in.min(PIECE as u64),
+            None => largest_in,
+        };
         let per_worker = largest_out
             .checked_add(largest_in)
             .and_then(|v| v.checked_add(PROBS_BYTES))
@@ -174,7 +195,7 @@ impl<R: Read + Seek> XzParallelReader<R> {
         // A block no slice on this target can hold is never held: the
         // decode runs on one thread, in the blocks' dictionaries.
         let holdable = isize::try_from(largest_out).is_ok();
-        let threads = if holdable {
+        let threads = if holdable && crate::mt::can_start_threads() {
             want.min(affordable).min(blocks.len()).max(1)
         } else {
             1
@@ -210,6 +231,7 @@ impl<R: Read + Seek> XzParallelReader<R> {
             let serial = XzReader::with_options(src, opts.clone().with_concatenated(true));
             return Ok(XzParallelReader {
                 src: None,
+                at: None,
                 serial: Some(Box::new(serial)),
                 opts,
                 blocks,
@@ -223,6 +245,7 @@ impl<R: Read + Seek> XzParallelReader<R> {
                 current: None,
                 spare_out: Vec::new(),
                 spare_in: Vec::new(),
+                probs: Vec::new(),
                 checks: Vec::new(),
                 total_out: 0,
                 per_worker: needed,
@@ -270,6 +293,7 @@ impl<R: Read + Seek> XzParallelReader<R> {
 
         Ok(XzParallelReader {
             src: Some(src),
+            at,
             serial: None,
             opts,
             blocks,
@@ -283,6 +307,7 @@ impl<R: Read + Seek> XzParallelReader<R> {
             current: None,
             spare_out: Vec::new(),
             spare_in: Vec::new(),
+            probs: Vec::new(),
             checks: Vec::new(),
             total_out: 0,
             per_worker,
@@ -301,7 +326,9 @@ impl<R: Read + Seek> XzParallelReader<R> {
     /// buffer, one block's compressed bytes and one probability table per
     /// worker, sized by the largest block in the file. Only bytes in RAM
     /// count: a block whose buffer goes on [`XzOptions::window`] memory adds
-    /// its compressed bytes and nothing for its output.
+    /// its compressed bytes and nothing for its output. With
+    /// [`XzParallelReader::with_source`] a worker holds at most 256 KiB of
+    /// its block's compressed bytes, and that is what is counted for them.
     ///
     /// A one-thread decode without [`XzOptions::verified_output`] holds no
     /// block when that is cheaper: it costs the largest block's dictionary,
@@ -351,9 +378,48 @@ impl<R: Read + Seek> XzParallelReader<R> {
         self.src.as_mut().expect("read by the serial decode")
     }
 
-    /// Reads one block's bytes and hands them to a worker.
+    /// Reads one block's bytes, unless its worker is to read them, and hands
+    /// the block to a worker.
     fn dispatch_one(&mut self) -> io::Result<()> {
         let plan = self.blocks[self.next_dispatch];
+        let bytes = match self.at {
+            Some(_) => self.spare_in.pop().unwrap_or_default(),
+            None => self.read_packed(&plan)?,
+        };
+
+        // Grow the pool only as far as there is work for it.
+        if self.pool.spawned() < self.threads {
+            self.pool.grow();
+        }
+        let unpacked_len = held_len(&plan)?;
+        let (out, window) = self.block_buf(unpacked_len);
+        let job = XzJob {
+            index: self.next_dispatch as u64,
+            stream: plan.stream,
+            block_in_stream: plan.block_in_stream,
+            file_offset: plan.file_offset,
+            unpacked_offset: plan.unpacked_offset,
+            unpacked_len,
+            unpadded_size: plan.unpadded_size,
+            bytes,
+            src: self.at.clone(),
+            check: plan.check,
+            verify: self.opts.verify_checks,
+            plan: self.opts.plan.clone(),
+            out,
+            window,
+            window_err: None,
+        };
+        self.pool
+            .dispatch(job)
+            .map_err(|k| io::Error::from(XzError::at(k, plan.stream, plan.file_offset)))?;
+        self.next_dispatch += 1;
+        self.in_flight += 1;
+        Ok(())
+    }
+
+    /// One block as it sits in the file, in a recycled buffer.
+    fn read_packed(&mut self, plan: &Plan) -> io::Result<Vec<u8>> {
         if self.pos != plan.file_offset {
             self.src().seek(SeekFrom::Start(plan.file_offset))?;
             self.pos = plan.file_offset;
@@ -382,35 +448,7 @@ impl<R: Read + Seek> XzParallelReader<R> {
         bytes.resize(want, 0u8);
         self.src().read_exact(&mut bytes)?;
         self.pos += plan.padded_size;
-
-        // Grow the pool only as far as there is work for it.
-        if self.pool.spawned() < self.threads {
-            self.pool.grow();
-        }
-        let unpacked_len = held_len(&plan)?;
-        let (out, window) = self.block_buf(unpacked_len);
-        let job = XzJob {
-            index: self.next_dispatch as u64,
-            stream: plan.stream,
-            block_in_stream: plan.block_in_stream,
-            file_offset: plan.file_offset,
-            unpacked_offset: plan.unpacked_offset,
-            unpacked_len,
-            unpadded_size: plan.unpadded_size,
-            bytes,
-            check: plan.check,
-            verify: self.opts.verify_checks,
-            plan: self.opts.plan.clone(),
-            out,
-            window,
-            window_err: None,
-        };
-        self.pool
-            .dispatch(job)
-            .map_err(|k| io::Error::from(XzError::at(k, plan.stream, plan.file_offset)))?;
-        self.next_dispatch += 1;
-        self.in_flight += 1;
-        Ok(())
+        Ok(bytes)
     }
 
     /// The buffer a block's job carries: a recycled one for a block that
@@ -449,6 +487,7 @@ impl<R: Read + Seek> XzParallelReader<R> {
                 unpacked_len,
                 unpadded_size: plan.unpadded_size,
                 bytes: self.spare_in.pop().unwrap_or_default(),
+                src: None,
                 check: plan.check,
                 verify: self.opts.verify_checks,
                 plan: self.opts.plan.clone(),
@@ -457,12 +496,17 @@ impl<R: Read + Seek> XzParallelReader<R> {
                 window_err: None,
             };
             let src = self.src.as_mut().expect("read by the serial decode");
-            let checks = match super::pool::decode_block_reader(&mut job, src) {
+            let checks = match super::pool::decode_block_reader(&mut job, src, &mut self.probs) {
                 Ok(checks) => checks,
                 Err(error) => {
                     // As in the worker path, malformed blocks stop delivery.
-                    // A source I/O error remains retryable with a fresh seek.
-                    self.failed = super::error::located(&error);
+                    // A source I/O error remains retryable with a fresh seek,
+                    // but for a source read by position, which fails alike
+                    // at every thread count.
+                    self.failed = match self.at {
+                        Some(_) => Some(Failed::keep(&error)),
+                        None => super::error::located(&error).map(Failed::Xz),
+                    };
                     return Err(error);
                 }
             };
@@ -528,11 +572,17 @@ impl<R: Read + Seek> XzParallelReader<R> {
             window_err,
         } = done;
         self.spare_in.push(bytes);
-        if let Err(kind) = res {
+        if let Err(fail) = res {
             out.recycle_into(&mut self.spare_out);
-            let error = XzError::in_block(kind, stream, block_in_stream, file_offset);
-            self.failed = Some(error);
-            return Err(super::error::to_io(error, window_err));
+            let error = match fail {
+                BlockFail::Xz(kind) => {
+                    let at = XzError::in_block(kind, stream, block_in_stream, file_offset);
+                    super::error::to_io(at, window_err)
+                }
+                BlockFail::Read(error) => error,
+            };
+            self.failed = Some(Failed::keep(&error));
+            return Err(error);
         }
         if let Some(c) = checks
             && !self.opts.plan.is_none()
@@ -545,10 +595,69 @@ impl<R: Read + Seek> XzParallelReader<R> {
     }
 }
 
+impl XzParallelReader<XzSource> {
+    /// A decode of the `.xz` file that is the `len` bytes of `source` at
+    /// `offset`, whose workers each read their own block, in pieces of at
+    /// most 256 KiB, while they decode it.
+    ///
+    /// [`XzParallelReader::with_options`] reads each block whole on the
+    /// caller's thread and hands it over, so up to
+    /// [`XzParallelReader::threads`] packed blocks are in memory. Here none
+    /// is, and [`XzOptions::memory_limit`] may pay for more threads. The
+    /// output and the format errors are the same. Offsets in errors count
+    /// from `offset`.
+    ///
+    /// `len` must be exact: an xz file is mapped from its end. Only the
+    /// bytes in that range are read, and some of them more than once: the
+    /// indexes first, then the blocks.
+    ///
+    /// An error of the source's own stops delivery at the block it hit,
+    /// after every block before it, and every later read returns one of the
+    /// same kind. A source that ends before `len` does is one:
+    /// [`io::ErrorKind::UnexpectedEof`].
+    ///
+    /// # Errors
+    ///
+    /// As [`XzParallelReader::with_options`]. A source error while the
+    /// indexes are read, a range that ends past what an offset can say among
+    /// them, is [`XzErrorKind::TruncatedInput`].
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use std::fs::File;
+    /// use std::io::Read;
+    /// use std::sync::Arc;
+    /// use lzma_turbo::xz::{XzOptions, XzParallelReader};
+    ///
+    /// # fn main() -> std::io::Result<()> {
+    /// let file = File::open("big.tar.xz")?;
+    /// let len = file.metadata()?.len();
+    /// let opts = XzOptions::default().with_threads(8).with_memory_limit(1 << 30);
+    /// let mut reader = XzParallelReader::with_source(Arc::new(file), 0, len, opts)?;
+    /// let mut out = Vec::new();
+    /// reader.read_to_end(&mut out)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_source(
+        source: Arc<dyn ReadAt + Send + Sync>,
+        offset: u64,
+        len: u64,
+        opts: XzOptions,
+    ) -> XzResult<Self> {
+        if offset.checked_add(len).is_none() {
+            return Err(XzError::at(XzErrorKind::TruncatedInput, 0, 0));
+        }
+        let source = XzSource::new(source, offset, len);
+        Self::build(source.clone(), Some(source), opts)
+    }
+}
+
 impl<R: Read + Seek> Read for XzParallelReader<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if let Some(error) = self.failed {
-            return Err(io::Error::from(error));
+        if let Some(failed) = &self.failed {
+            return Err(failed.again());
         }
         if out.is_empty() {
             return Ok(0);
@@ -562,7 +671,7 @@ impl<R: Read + Seek> Read for XzParallelReader<R> {
                 Err(error) => {
                     // As with whole blocks, a malformed stream stops delivery
                     // and a source I/O error may be retried.
-                    self.failed = super::error::located(&error);
+                    self.failed = super::error::located(&error).map(Failed::Xz);
                     Err(error)
                 }
             };

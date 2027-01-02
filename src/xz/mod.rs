@@ -54,6 +54,7 @@ mod blockdec;
 mod parallel;
 mod pool;
 mod reader;
+mod source;
 
 pub use adaptive::XzAdaptiveDecoder;
 pub use block::{BlockHeader, MAX_BLOCK_HEADER_SIZE};
@@ -67,6 +68,7 @@ pub use index::{
 };
 pub use parallel::XzParallelReader;
 pub use reader::XzReader;
+pub use source::XzSource;
 pub use stream::{CheckType, StreamFlags, StreamFooter, StreamHeader, probe};
 
 use crate::mt::checksum::ChecksumPlan;

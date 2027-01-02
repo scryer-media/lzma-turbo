@@ -73,6 +73,37 @@ fn run8(buf: &[u8], diff: usize, start: usize, limit: usize) -> usize {
     start + off
 }
 
+/// [`match_run`] for a caller that owns the bytes after `limit` too: a word
+/// may straddle the limit inside `buf`, and the answer is clamped to it. A
+/// short run ends inside the first word, so this avoids cutting two slices
+/// and handling a byte tail at every node. The binary-tree walk
+/// uses it on wasm32.
+///
+/// Panics unless `diff <= i <= limit <= buf.len()`.
+#[inline(always)]
+pub(crate) fn straddling_run(buf: &[u8], diff: usize, mut i: usize, limit: usize) -> usize {
+    assert!(diff <= i && i <= limit && limit <= buf.len());
+    while i + 8 <= buf.len() {
+        // SAFETY: the loop condition leaves eight bytes at i. The assertion
+        // proves i - diff is in the same slice, and i only increases.
+        let x = unsafe {
+            let p = buf.as_ptr().add(i);
+            p.cast::<u64>().read_unaligned() ^ p.sub(diff).cast::<u64>().read_unaligned()
+        };
+        if x != 0 {
+            return (i + (x.to_le().trailing_zeros() as usize >> 3)).min(limit);
+        }
+        i += 8;
+        if i >= limit {
+            return limit;
+        }
+    }
+    while i < limit && buf[i] == buf[i - diff] {
+        i += 1;
+    }
+    i
+}
+
 /// The sixteen-byte scan, kept as the other arm of the A/B. It wins a
 /// microbenchmark of the scan alone on both hosts and loses the encode it is
 /// part of; `docs/simd-kernels-report.md` has the numbers and why.

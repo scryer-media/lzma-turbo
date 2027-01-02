@@ -38,6 +38,8 @@ fn main() -> std::io::Result<()> {
 Two more readers cover the other common cases:
 
 - `xz::XzParallelReader` decodes a file you can seek in on several threads.
+  `with_source` takes one that can be read at any offset, and then each thread
+  reads the blocks it decodes.
 - `xz::XzAdaptiveDecoder` decodes a file that is still arriving: feed it input
   as it lands and collect the output as it is produced.
 
@@ -160,10 +162,11 @@ all: `--no-default-features` builds it as `no_std` with `alloc`.
 The crate builds for `wasm32-unknown-unknown` with `--no-default-features`,
 and with `--no-default-features --features std,asm,crc,native-crypto,xz` for
 the decoder, `.xz` and its checks; CI builds both. `asm` does nothing there.
-The threaded decoders need real threads and are not available.
+Where no thread can be started, as in most guests, the threaded encoders and
+decoders run on the calling thread and give the same data.
 
-The same feature set, with `enc`, also runs on `wasm32-wasip1`,
-`wasm32-wasip2` and `wasm32-unknown-emscripten`. CI runs
+The same feature set, with `enc`, also runs on `wasm32-wasip1`
+(with and without SIMD128), `wasm32-wasip2` and `wasm32-unknown-emscripten`. CI runs
 [`examples/wasm_portable_check.rs`](examples/wasm_portable_check.rs) on each,
 under wasmtime and Node: it decodes every `.xz` and `.lzma` fixture and
 encodes every source file, and its report must equal the native one.

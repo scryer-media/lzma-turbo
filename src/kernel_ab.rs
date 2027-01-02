@@ -39,6 +39,10 @@
 //!   one thread runs a binary tree in normal mode, or `inline` (default).
 //! - `LZMA_TURBO_HC_HEADS`: `off` for the C's hash-chain finder, which looks
 //!   each position's head up as it gets there, or `on` (default).
+//! - `LZMA_TURBO_XZ_BUFFERS`: `new` for a dictionary and a probability table
+//!   allocated for every xz block, or `kept` (default).
+//! - `LZMA_TURBO_XZ_SLICE`: `copy` to have `encode_xz_mt` copy every block
+//!   out of its input first, or `in-place` (default).
 //!
 //! The numbers these produced are in `docs/simd-kernels-report.md`.
 
@@ -80,6 +84,18 @@ pub(crate) fn bcj_scan_wide() -> bool {
 pub(crate) fn bcj2_sdk() -> bool {
     static CACHED: AtomicU8 = AtomicU8::new(UNSET);
     cached(&CACHED, "LZMA_TURBO_BCJ2", |v| u8::from(v == "sdk")) == 1
+}
+
+/// Whether the xz decoders carry a block's buffers to the next block.
+pub(crate) fn xz_keep_buffers() -> bool {
+    static CACHED: AtomicU8 = AtomicU8::new(UNSET);
+    cached(&CACHED, "LZMA_TURBO_XZ_BUFFERS", |v| u8::from(v != "new")) == 1
+}
+
+/// Whether `encode_xz_mt` compresses unfiltered blocks where they are.
+pub(crate) fn xz_slice_in_place() -> bool {
+    static CACHED: AtomicU8 = AtomicU8::new(UNSET);
+    cached(&CACHED, "LZMA_TURBO_XZ_SLICE", |v| u8::from(v != "copy")) == 1
 }
 
 /// Whether the delta decoder adds a block at a time at wide distances.

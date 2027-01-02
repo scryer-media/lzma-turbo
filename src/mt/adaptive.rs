@@ -386,7 +386,8 @@ pub struct Lzma2AdaptiveDecoder {
     /// comes back after another, as it does when the limit changes mid-run.
     last_refusal: Option<(u64, u8)>,
 
-    /// A worker's error, held until everything before it has been delivered.
+    /// The error of a worker, or of the chase while earlier output is waiting,
+    /// held until everything before it has been delivered.
     failed: Option<(u64, Error)>,
     complete: bool,
     cancelled: bool,
@@ -1238,10 +1239,36 @@ impl Lzma2AdaptiveDecoder {
     /// Every later run decoded on the calling thread waits for the runs
     /// before it as well, so what it decodes is never held behind them.
     ///
+    /// Input that is fed cannot be given back when the dictionary is needed,
+    /// so it is taken only up to what the dictionary would leave of the limit,
+    /// from the first piece. The runs' output still has the whole limit beside
+    /// it until the dictionary is there.
+    ///
     /// The limit has to hold the dictionary and a piece of input. Under less,
-    /// the decode goes on in just those. Call it before anything is drained.
+    /// the decode goes on in just those, fed input being taken a piece at a
+    /// time. Call it before anything is fed or drained.
     pub fn set_dictionary_charged(&mut self, on: bool) {
         self.charge_dic = on;
+    }
+
+    /// What the input has to leave of the limit for a dictionary that is to
+    /// be charged and is not there yet. Nothing with a source, whose pieces
+    /// are given back. See [`Self::set_dictionary_charged`].
+    fn dictionary_to_come(&self) -> u64 {
+        if !self.charge_dic || self.st.is_some() || self.from.0.is_some() {
+            return 0;
+        }
+        // Properties with no dictionary size fail where it is allocated.
+        self.chase_dictionary().unwrap_or(0)
+    }
+
+    /// Whether the decoder has run dry: nothing unclaimed at the cursor, no
+    /// run out and no output waiting, so nothing will make room for input.
+    fn is_dry(&self) -> bool {
+        self.segs.piece_at(self.cursor_in).is_none()
+            && self.outstanding == 0
+            && self.ready.is_empty()
+            && self.part.is_none()
     }
 
     /// Gives back what is parked over the limit.
@@ -1354,7 +1381,14 @@ impl Lzma2AdaptiveDecoder {
         // Into a buffer the decode has finished with where there is one: on a
         // stream of large runs this is the difference between faulting in
         // every page of the input once and faulting in none of them.
+        // One whose capacity would take the room set aside for the dictionary
+        // is let go instead.
         let spare = self.segs.take_spare();
+        let to_come = self.dictionary_to_come();
+        let spare = spare.filter(|b| {
+            let held = self.input_held() + PIECE_OVERHEAD + b.capacity() as u64;
+            to_come == 0 || held <= self.runs_limit().saturating_sub(to_come)
+        });
         stat!(if spare.is_some() {
             self.stats.in_reused += 1;
         } else {
@@ -1521,6 +1555,20 @@ impl Lzma2AdaptiveDecoder {
             self.shed_parked(1, false);
             take = self.input_room(len, whole);
         }
+        // A limit that does not hold the charged dictionary and a piece would
+        // refuse for good: a decoder that has run dry takes one piece.
+        let short = |take: usize| take == 0 || (whole && take < len);
+        if self.charge_dic && short(take) && self.is_dry() {
+            self.shed_parked(u64::MAX, true);
+            take = self.input_room(len, whole);
+            if short(take) {
+                take = if whole {
+                    len
+                } else {
+                    len.min(MIN_PIECE as usize)
+                };
+            }
+        }
         // Refused outright, that is: a part taken is input the decoder is
         // still reading, and the rest is offered again on the next turn.
         self.input_refused = take == 0 || (whole && take < len);
@@ -1679,10 +1727,11 @@ impl Lzma2AdaptiveDecoder {
     }
 
     /// What the limit leaves for input once everything else the decoder is
-    /// holding is counted.
+    /// holding is counted, and a charged dictionary that is not there yet.
     fn input_free(&self) -> u64 {
         let other = self.holding() - self.segs.held_bytes();
-        self.limit().saturating_sub(other)
+        let beside = self.runs_limit().saturating_sub(self.dictionary_to_come());
+        self.limit().saturating_sub(other).min(beside)
     }
 
     /// The packed size of the run the decoder is about to claim, or zero
@@ -1905,7 +1954,7 @@ impl Lzma2AdaptiveDecoder {
                 Dispatch::Chase if !self.chase_may_step() => {}
                 Dispatch::Chase => {
                     stat!(self.stats.chase_steps += 1;);
-                    let step = self.st_step(&mut sink, &mut left);
+                    let step = self.chase_step(&mut sink, &mut left);
                     let step = if self.st_lone_run {
                         step.map_err(|error| locate(0, 0, error))
                     } else {
@@ -1953,7 +2002,7 @@ impl Lzma2AdaptiveDecoder {
                         && self.held_bytes() < self.limit();
                     if !busy && !waiting_for_input && self.chase_may_step() {
                         stat!(self.stats.chase_steps_none_arm += 1;);
-                        if self.st_step(&mut sink, &mut left)? {
+                        if self.chase_step(&mut sink, &mut left)? {
                             did = true;
                         }
                     }
@@ -2297,11 +2346,18 @@ impl Lzma2AdaptiveDecoder {
         any
     }
 
+    /// Whether all the output before `off` has been handed over. A block cut
+    /// by a limited drain counts as emitted whole, so what is left of it is
+    /// asked about too.
+    fn delivered_to(&self, off: u64) -> bool {
+        self.emitted_out >= off && self.part.is_none()
+    }
+
     fn check_failed(&mut self) -> Result<(), Error> {
         if let Some((off, e)) = self.failed {
             // In order, everything before the bad run has now been delivered;
             // out of order there is nothing to wait for.
-            if !self.ordered || self.emitted_out >= off {
+            if !self.ordered || self.delivered_to(off) {
                 self.cancel();
                 self.cancelled = false;
                 self.window_err.0 = self.failed_window.0.take();
@@ -2705,6 +2761,26 @@ impl Lzma2AdaptiveDecoder {
                 Err(e)
             }
         }
+    }
+
+    /// [`Self::st_step`], with its error held as a worker's is while the
+    /// output before it has not all been delivered: runs still out with
+    /// workers, or landed and waiting to be handed over.
+    /// [`Self::check_failed`] reports it when its turn comes.
+    fn chase_step<F: FnMut(u64, &[u8])>(
+        &mut self,
+        sink: &mut F,
+        left: &mut usize,
+    ) -> Result<bool, Error> {
+        self.st_step(sink, left).or_else(|e| {
+            if !self.ordered || self.delivered_to(self.cursor_out) {
+                return Err(e);
+            }
+            self.failed = Some((self.cursor_out, e));
+            self.failed_window.0 = self.window_err.0.take();
+            self.failed_read.0 = self.read_err.0.take();
+            Ok(true)
+        })
     }
 
     /// Decodes on the calling thread: one step of at most
@@ -3284,6 +3360,37 @@ mod tests {
             },
         )
         .expect("props")
+    }
+
+    /// A run the calling thread decodes while an earlier one is out fails
+    /// after that one's output, not before it.
+    #[test]
+    fn a_chased_run_fails_after_the_runs_before_it() {
+        let first = run(1000, 7);
+        let mut stream = first.clone();
+        // An LZMA chunk of 6,000 bytes from 10 that start no range coder.
+        stream.extend_from_slice(&[0xE0, 0x17, 0x6F, 0x00, 0x09, 93]);
+        stream.extend_from_slice(&[0xFF; 10]);
+        stream.push(0);
+
+        let mut d = decoder(2, 4000);
+        hold(&mut d, &stream);
+        d.end_of_input();
+        d.scan().expect("scan");
+        assert!(matches!(d.dispatch(), Ok(Dispatch::Sent)));
+        assert!(matches!(d.dispatch(), Ok(Dispatch::Chase)));
+        // The first run has not been taken in, whatever its worker has done.
+        let mut early = 0;
+        let step = d.chase_step(&mut |_, b: &[u8]| early += b.len(), &mut usize::MAX.clone());
+        assert_eq!((step, early), (Ok(true), 0));
+
+        let mut out = Vec::new();
+        let res = d.drain(|off, b| {
+            assert_eq!(off, out.len() as u64);
+            out.extend_from_slice(b);
+        });
+        assert_eq!(res, Err(Error::CorruptData));
+        assert_eq!(out, first[3..]);
     }
 
     /// Exactly `bytes`, in an allocation exactly that large, so what the

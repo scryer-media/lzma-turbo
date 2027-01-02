@@ -12,7 +12,6 @@
 //! which costs twenty-four bytes of state instead of sixteen bytes per block.
 
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 use std::io::{self, Read};
 
@@ -27,14 +26,22 @@ use super::stream::{
 };
 use super::vli;
 use crate::crc::Crc32;
+use crate::reader::ReaderMemory;
 
 /// The input buffer. Large enough to hold any single field - a block header is
 /// at most 1024 bytes - with room left over to keep the LZMA2 decoder fed.
-pub(crate) const BUF: usize = 1 << 16;
+///
+/// It is the other readers' size, so that one can take the buffer another
+/// left.
+pub(crate) const BUF: usize = crate::reader::IN_BUF_SIZE;
 
 /// The largest check field the format can describe: reserved ids 13-15 are
 /// sixty-four bytes (spec §2.1.1.2).
 const MAX_CHECK_SIZE: usize = 64;
+
+/// The probabilities an LZMA2 decoder allocates, whatever its dictionary. A
+/// longer table from an LZMA stream is not kept.
+const MAX_KEPT_PROBS: usize = crate::lzma::consts::lzma_props_get_num_probs(4, 0);
 
 /// A buffered pull source that can be asked for a run of bytes.
 struct Source<R> {
@@ -48,10 +55,17 @@ struct Source<R> {
 }
 
 impl<R: Read> Source<R> {
-    fn new(inner: R) -> Self {
+    /// Reads into `buf` if it is an input buffer, and into a new one if not.
+    /// Its contents are never looked at: `end` says what has been read.
+    fn with_buf(inner: R, buf: Box<[u8]>) -> Self {
+        let buf = if buf.len() == BUF {
+            buf
+        } else {
+            alloc::vec![0u8; BUF].into_boxed_slice()
+        };
         Source {
             inner,
-            buf: vec![0u8; BUF].into_boxed_slice(),
+            buf,
             pos: 0,
             end: 0,
             eof: false,
@@ -159,6 +173,9 @@ pub struct XzReader<R: Read> {
     check_size: usize,
     /// The block being decoded.
     dec: Option<BlockDecoder>,
+    /// The dictionary and the probability table of the block before, for the
+    /// next one. The input buffer is in `src`.
+    memory: ReaderMemory,
     /// File offset of the current block's header.
     block_start: u64,
     block_header_size: usize,
@@ -181,7 +198,7 @@ pub struct XzReader<R: Read> {
 
 /// What is kept of the error that stopped a reader, to return it again: an
 /// `io::Error` is not `Clone`.
-enum Failed {
+pub(super) enum Failed {
     /// A format failure, located.
     Xz(XzError),
     /// The source's own error, by kind and message.
@@ -189,14 +206,14 @@ enum Failed {
 }
 
 impl Failed {
-    fn keep(error: &io::Error) -> Self {
+    pub(super) fn keep(error: &io::Error) -> Self {
         match super::error::located(error) {
             Some(xz) => Failed::Xz(xz),
             None => Failed::Source(error.kind(), error.to_string()),
         }
     }
 
-    fn again(&self) -> io::Error {
+    pub(super) fn again(&self) -> io::Error {
         match self {
             Failed::Xz(xz) => (*xz).into(),
             Failed::Source(kind, message) => io::Error::new(*kind, message.clone()),
@@ -212,8 +229,30 @@ impl<R: Read> XzReader<R> {
 
     /// A reader with the given options.
     pub fn with_options(inner: R, opts: XzOptions) -> Self {
+        Self::with_memory(inner, opts, ReaderMemory::default())
+    }
+
+    /// As [`Self::with_options`], on the buffers an earlier reader left: see
+    /// [`ReaderMemory`]. Output and errors are those of a reader with new
+    /// buffers.
+    ///
+    /// [`XzOptions::memory_limit`] covers the dictionary kept as it covers a
+    /// new one: a kept dictionary larger than the limit is released before
+    /// any block is decoded, even where the block would have needed less of
+    /// it. Without this constructor too, a reader carries its dictionary from
+    /// block to block and from stream to stream.
+    pub fn with_memory(inner: R, opts: XzOptions, mut memory: ReaderMemory) -> Self {
+        if memory.dic.capacity() as u64 > opts.memory_limit {
+            memory.dic = Vec::new();
+        }
+        // An LZMA stream's table can be a hundred times the one size every
+        // LZMA2 stream has.
+        if memory.probs.capacity() > MAX_KEPT_PROBS {
+            memory.probs = Vec::new();
+        }
+        let input = core::mem::take(&mut memory.input);
         XzReader {
-            src: Source::new(inner),
+            src: Source::with_buf(inner, input),
             opts,
             state: State::StreamHeader,
             stream: 0,
@@ -224,6 +263,7 @@ impl<R: Read> XzReader<R> {
             },
             check_size: 0,
             dec: None,
+            memory,
             block_start: 0,
             block_header_size: 0,
             index_size: 0,
@@ -283,6 +323,18 @@ impl<R: Read> XzReader<R> {
     #[must_use]
     pub fn block_checks(&self) -> &[BlockCheck] {
         &self.checks
+    }
+
+    /// Ends the decode, wherever it stands, and hands back its buffers for
+    /// the next reader. The source is dropped. A dictionary from a
+    /// [`crate::WindowBacking`] goes back to its allocator instead.
+    #[must_use]
+    pub fn into_memory(mut self) -> ReaderMemory {
+        if let Some(dec) = self.dec.take() {
+            dec.release(&mut self.memory);
+        }
+        self.memory.input = self.src.buf;
+        self.memory
     }
 
     /// Gives the underlying reader back.
@@ -368,6 +420,7 @@ impl<R: Read> XzReader<R> {
             limits,
             self.opts.window.as_ref(),
             &mut window_err,
+            &mut self.memory,
         )
         .map_err(|k| self.fail_with(k, window_err.take()))?;
         self.dec = Some(dec);
@@ -435,7 +488,9 @@ impl<R: Read> XzReader<R> {
         let dec = self.dec.take().expect("block");
         let packed = dec.packed();
         let unpacked = dec.unpacked();
-        let check = dec.finish(&buf[padding..n]).map_err(|k| self.fail(k))?;
+        let check = dec
+            .finish(&buf[padding..n], &mut self.memory)
+            .map_err(|k| self.fail(k))?;
         if !self.opts.plan.is_none() {
             self.checks.push(check);
         }

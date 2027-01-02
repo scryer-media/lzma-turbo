@@ -169,7 +169,8 @@ const HEADERS: &[(&str, &str)] = &[
 /// `sdk_enc_free`, so the Rust side never has to know how the SDK allocates.
 const WRAPPER_C: &str = r#"/* An in-process wrapper over the pinned SDK's encoder, for differential
    testing. The settings mirror `cargo xtask lzma-util`'s oracles exactly, so
-   that a fuzz finding and a parity-test failure mean the same thing. */
+   that a fuzz finding and a parity-test failure mean the same thing; the
+   LZMA1 call differs from `lzma-oracle` only in announcing the input size. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -225,8 +226,10 @@ static void apply(const SdkEncProps *p, CLzmaEncProps *props) {
   props->numThreads = p->numThreads;
 }
 
-/* LZMA-Alone: the 5 property bytes, the 8-byte size, then the stream. This is
-   `lzma-oracle.c` and `lzma-oracle-mt.c` byte for byte. */
+/* LZMA-Alone: the 5 property bytes, the 8-byte size, then the stream. The size
+   is announced before the encode, as `LzmaEnc_MemEncode` announces it and as
+   `encode_lzma_alone` does: the match finder sizes its hash table by it, so an
+   encoder that is not told may choose other matches. */
 int sdk_enc_lzma1(const Byte *src, size_t srcLen, const SdkEncProps *p,
                   Byte **out, size_t *outLen) {
   CLzmaEncProps props; apply(p, &props);
@@ -236,6 +239,7 @@ int sdk_enc_lzma1(const Byte *src, size_t srcLen, const SdkEncProps *p,
     SRes res = LzmaEnc_SetProps(enc, &props);
     if (res != SZ_OK) { LzmaEnc_Destroy(enc, &g_Alloc, &g_Alloc); return res; }
   }
+  LzmaEnc_SetDataSize(enc, (UInt64)srcLen);
   {
     MemOut sink; MemOut_Init(&sink);
     Byte header[LZMA_PROPS_SIZE + 8]; size_t hs = LZMA_PROPS_SIZE;

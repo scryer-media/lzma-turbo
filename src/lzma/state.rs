@@ -181,8 +181,28 @@ impl LzmaDec {
         prop: LzmaProps,
         dic: crate::window::CallerWindow,
     ) -> Result<Self, Error> {
-        debug_assert_eq!(dic.as_slice().len(), prop.dic_buf_size());
-        Self::with_dic(prop, DicBuf::Caller(dic))
+        Self::with_caller_dic_and_probs(prop, dic, Vec::new())
+    }
+
+    /// As [`LzmaDec::with_caller_dic`], on a probability table an earlier
+    /// decoder may have written: see [`LzmaDec::with_used_buffers`].
+    #[cfg(feature = "std")]
+    pub(crate) fn with_caller_dic_and_probs(
+        prop: LzmaProps,
+        dic: crate::window::CallerWindow,
+        probs: Vec<u16>,
+    ) -> Result<Self, Error> {
+        let dic_buf_size = prop.dic_buf_size();
+        debug_assert_eq!(dic.as_slice().len(), dic_buf_size);
+        let dic_buf_size = dic_buf_size.min(dic.as_slice().len());
+        Self::with_buffers(prop, DicBuf::Caller(dic), dic_buf_size, probs)
+    }
+
+    /// As [`LzmaDec::new_probs_only`], on a probability table an earlier
+    /// decoder may have written: see [`LzmaDec::with_used_buffers`].
+    #[cfg(all(feature = "std", feature = "xz"))]
+    pub(crate) fn used_probs_only(prop: LzmaProps, probs: Vec<u16>) -> Result<Self, Error> {
+        Self::with_buffers(prop, DicBuf::Owned(Vec::new()), 0, probs)
     }
 
     fn alloc(prop: LzmaProps, dic_buf_size: usize) -> Result<Self, Error> {

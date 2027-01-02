@@ -255,6 +255,15 @@ announced to the finder as `LzmaEnc_MemPrepare` announces it, so the bytes are
 `encode_to_vec`'s. `Lzma2Encoder::mem_usage_per_thread_at` counts the window in
 place of the block.
 
+`XzEncoder::encode_at` does the same for the blocks of an `.xz` file, whose
+check is computed over the bytes as the window takes them in. It compares the
+two estimates for the dictionary and the block size in use. The
+single-threaded hash chains go through a window whichever way the block
+arrives, so there the copy is always saved. The binary trees read a copied
+block in place, and the block is copied where the window and its hand-off
+buffers would be the larger. A filter changes the block before it is
+compressed, so filtered blocks are always copied.
+
 ## How the port is proved
 
 **Bit-exact parity, `tests/lzma_parity.rs` and `tests/lzma2_encoder.rs`.**

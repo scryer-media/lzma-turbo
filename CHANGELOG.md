@@ -25,16 +25,64 @@ the whole run packed and unpacked, and a memory limit admits runs by that.
 `take_read_error` hands back the source's own error. Fed input behaves as it
 did.
 
+An error in a run `Lzma2AdaptiveDecoder` decodes on the calling thread, a
+failed read included, is reported after the output of the runs before it that
+workers still have, as a worker's error is. With `drain_upto` either is
+reported once the block a call stopped inside has been handed over in full.
+
 `Lzma2AdaptiveDecoder::set_dictionary_charged` counts the dictionary of runs
 decoded on the calling thread against the memory limit from when it is first
-needed, so that runs decoded by workers have the whole limit until then. Off
-by default.
+needed, so that runs decoded by workers have the whole limit until then. Fed
+input is taken only up to what the dictionary leaves of the limit. Off by
+default.
 
 `Lzma2Encoder::encode_at` encodes a range of a source that can be read at any
 offset. Each block thread reads its own block through the match finder's
 window while compressing it, where `encode_mt` first copies the whole block.
 The output is that of `encode_to_vec`. `mem_usage_per_thread_at` is the memory
 estimate for it, and `take_read_error` hands back the source's own error.
+
+The xz decoders carry their buffers from block to block. `XzReader` keeps its
+dictionary and probability table across blocks and streams, releasing a
+dictionary larger than `XzOptions::memory_limit`, and the block workers keep
+their probability tables. `XzReader::with_memory` and `into_memory` hand a
+`ReaderMemory` on to another reader, as `Lzma2Reader` and `LzmaReader` do.
+
+`XzParallelReader::with_source` decodes an `.xz` file in a range of a source
+that can be read at any offset. Each worker reads its own block, at most
+256 KiB at a time, so no packed block is held, and a memory limit admits
+threads by that. The output and the format errors are those of
+`with_options`.
+
+`XzEncoder::encode_at` writes a range of a source that can be read at any
+offset as a whole `.xz` stream. Each block thread reads its own block through
+the match finder's window where that is estimated to take less memory than
+holding a copy of the block, and the blocks are copied otherwise and with
+filters. The output is that of `push` and `finish`. `take_read_error` hands
+back the source's own error.
+
+`XzEncoder::set_check`, `set_filters` and `encode_at` return `Error::Param`
+once a whole block has been pushed, also while it waits for the rest of its
+parallel batch.
+
+`encode_xz` and `encode_xz_mt` compress unfiltered blocks from the caller's
+slice instead of copying each one first. The output is unchanged.
+
+On WebAssembly, a guest that cannot start a thread now runs the threaded
+encoders and decoders on the calling thread, with the same data. Asking
+for threads there panicked in the encoders, and `XzParallelReader`,
+`XzAdaptiveDecoder` and `Lzma2ParallelReader` refused valid streams.
+
+The WebAssembly decoder copies matches of eight bytes or more a word at a
+time, and the encoder takes distance slots from a leading-zero count
+instead of a 16 KiB table. Without SIMD128, the binary-tree match finder
+also compares matches with the bounded word reads the SIMD128 build uses.
+Without SIMD128, `.xz` decodes took 18.75 to 17.98 ms for 2.8 MB of text
+(7/7 pairs) and 5.71 to 4.78 ms for 2 MB of short repeats (7/7). Level 5
+encodes of a repeating 64 KiB block took 124 to 117 ms (15/15 pairs), and
+the same text took 6.5% fewer instructions in wasmtime 47. With SIMD128,
+decoding the text took 18.69 to 17.53 ms (9/11) and encoding was unchanged.
+Times are from Node 26 on M5 Max. The encoded bytes are unchanged.
 
 ## 0.12.6 - 2026-12-26
 

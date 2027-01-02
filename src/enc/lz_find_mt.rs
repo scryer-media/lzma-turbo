@@ -90,7 +90,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::enc::consts::*;
 use crate::enc::lz_find::MatchFinder;
-use crate::enc::match_run::match_run;
+use crate::enc::match_run::{match_run, straddling_run};
 use crate::enc::stream::SeqInStream;
 use crate::error::Error;
 use crate::mt::event::Event;
@@ -748,12 +748,8 @@ pub(super) fn get_matches_spec_n_2(
                 let mut b = unsafe { at(win, len) };
                 if a == b {
                     let from = len;
-                    len = if cfg!(all(
-                        target_arch = "wasm32",
-                        target_feature = "simd128",
-                        not(feature = "kernel-ab")
-                    )) {
-                        tree_match_run(win, diff, from + 1, len_limit)
+                    len = if cfg!(all(target_arch = "wasm32", not(feature = "kernel-ab"))) {
+                        straddling_run(win, diff, from + 1, len_limit)
                     } else {
                         match_run(win, diff, from + 1, len_limit)
                     };
@@ -916,33 +912,6 @@ pub(super) fn get_matches_spec_n_2(
         }
     }
     Some((di, pos))
-}
-
-/// A short run often ends inside the first word. Let that word straddle
-/// the match limit inside the published window and clamp the result. This
-/// avoids cutting two slices and handling a byte tail at every tree node.
-#[inline(always)]
-fn tree_match_run(win: &[u8], diff: usize, mut i: usize, limit: usize) -> usize {
-    assert!(diff <= i && i <= limit && limit <= win.len());
-    while i + 8 <= win.len() {
-        // SAFETY: the loop condition leaves eight bytes at i. The assertion
-        // proves i - diff is in the same slice, and i only increases.
-        let x = unsafe {
-            let p = win.as_ptr().add(i);
-            p.cast::<u64>().read_unaligned() ^ p.sub(diff).cast::<u64>().read_unaligned()
-        };
-        if x != 0 {
-            return (i + (x.to_le().trailing_zeros() as usize >> 3)).min(limit);
-        }
-        i += 8;
-        if i >= limit {
-            return limit;
-        }
-    }
-    while i < limit && win[i] == win[i - diff] {
-        i += 1;
-    }
-    i
 }
 
 /// Batch four consecutive full-length matches when the head distances and
@@ -5539,7 +5508,7 @@ mod tests {
                     let limit = start + n;
                     for end in [limit, limit + 7] {
                         assert_eq!(
-                            super::tree_match_run(&win[..end], diff, start, limit),
+                            super::straddling_run(&win[..end], diff, start, limit),
                             start + stop.min(n)
                         );
                     }

@@ -14,13 +14,14 @@ updates its entry in the same commit; a new surface lands with one.
 
 ## Inventory
 
-- In the Wasm SIMD128 tree walk, `tree_match_run` reads two unaligned
+- On wasm32, with SIMD128 or without, the binary-tree walk compares matches
+  with `straddling_run` in `src/enc/match_run.rs`. It reads two unaligned
   words only while both fit in the published window. The reported length
   is capped at the match limit even when a word straddles it.
   `the_tree_scan_clamps_words_at_each_match_and_window_boundary` checks
   the word loads and tails natively and in Wasmtime. Its `the_` prefix
   also selects it for the `unchecked-kernel-miri` CI job. In
-  `repeat_matches`, two vector stores fill eight checked links for
+  the SIMD128 `repeat_matches`, two vector stores fill eight checked links for
   distance one and three fill twelve checked output words for each full
   batch. Wasmtime runs
   `long_match_batches_preserve_tree_links_and_output_limits` against the
@@ -41,6 +42,17 @@ updates its entry in the same commit; a new surface lands with one.
   periods 1 through 17 at dictionary wraps and short caller output limits.
   The native run checks the portable path. The Wasm instructions are
   exercised on Wasmtime and in Chromium, outside Miri.
+- On wasm32, `lzma_dec_decode_real` copies matches of eight bytes or more with
+  `copy_match`, which loads and stores unaligned words and ends with one that
+  may overlap the last. It is used only when the source did not wrap, so that
+  every word loaded was final before the word it is stored to.
+  `a_word_match_copy_is_the_byte_copy_and_writes_nothing_else` in
+  `src/lzma/decode.rs` compares it with the byte loop at distances 1 to 40 and
+  above, with the bytes around the match, natively and on Wasmtime. The
+  Wasmtime runs of
+  `match_distances_near_the_dictionary_size_cross_its_end` and
+  `short_match_periods_cross_dictionary_and_output_boundaries` check the
+  condition at the dictionary's end.
 - Tree/table pointer access and the portable register walk:
   `the_unchecked_walk_is_the_checked_walk_on_any_tables`,
   `the_walk_refuses_what_it_cannot_vouch_for`, and the six
@@ -121,7 +133,10 @@ updates its entry in the same commit; a new surface lands with one.
   reach the decode loops holding an earlier stream's contents and may be
   longer than the stream needs: the `reader::reuse_tests::` cases decode on
   buffers filled with non-zero garbage and compare with new ones, and the
-  `decode_reused` fuzz target does the same for arbitrary streams.
+  `decode_reused` fuzz target does the same for arbitrary streams. The xz
+  decoders keep these buffers between blocks as well:
+  `tests/xz_at.rs::a_reader_on_kept_memory_reads_the_same_file` compares them
+  with new ones across block sizes, filters and damaged files.
 - Shared finder storage and borrowed direct-input lifetime/ownership in
   `run_block`: `a_direct_block_is_read_as_the_copied_window_is` in
   `src/enc/lz_find_mt.rs`, native and Miri; native producer panic,

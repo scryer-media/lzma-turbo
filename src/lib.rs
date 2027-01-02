@@ -106,7 +106,7 @@ pub use reader::{Lzma2Reader, LzmaReader, ReaderMemory};
 #[cfg(feature = "std")]
 pub use window::{WindowAllocError, WindowAllocator, WindowBacking, WindowMemory};
 #[cfg(feature = "xz")]
-pub use xz::{XzAdaptiveDecoder, XzError, XzOptions, XzParallelReader, XzReader};
+pub use xz::{XzAdaptiveDecoder, XzError, XzOptions, XzParallelReader, XzReader, XzSource};
 
 #[cfg(feature = "crc")]
 pub mod crc;

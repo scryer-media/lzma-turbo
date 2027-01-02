@@ -17,6 +17,7 @@ use super::stream::CheckType;
 use crate::error::{FinishMode, Status};
 use crate::lzma2::Lzma2Decoder;
 use crate::mt::checksum::ChecksumPlan;
+use crate::reader::ReaderMemory;
 
 /// The maximum LZMA2 output produced per turn through a filter chain.
 const SCRATCH: usize = 1 << 16;
@@ -90,6 +91,11 @@ impl BlockDecoder {
     /// `max_block_size`, and the LZMA2 errors for an impossible property byte.
     /// [`XzErrorKind::WindowAlloc`] when the window's allocator fails, with
     /// the allocator's own failure put in `window_err`.
+    ///
+    /// The dictionary and the probability table come from `memory` where
+    /// what it holds is large enough, and the limit then covers the whole
+    /// dictionary kept, not only what this block needs of it.
+    /// [`BlockDecoder::release`] gives them back.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         chain: &FilterChain,
@@ -100,6 +106,7 @@ impl BlockDecoder {
         limits: BlockLimits,
         window: Option<&crate::WindowBacking>,
         window_err: &mut Option<crate::WindowAllocError>,
+        memory: &mut ReaderMemory,
     ) -> Result<Self, XzErrorKind> {
         if let Some(n) = limits.uncompressed_size
             && n > limits.max_block_size
@@ -133,6 +140,10 @@ impl BlockDecoder {
                 limit: limits.memory_limit,
             });
         }
+        if memory.dic.capacity() as u64 > limits.memory_limit {
+            memory.dic = Vec::new();
+        }
+        let probs = core::mem::take(&mut memory.probs);
         let lzma2 = match caller {
             Some(w) => {
                 let mem = w.allocate(size).map_err(|e| {
@@ -143,9 +154,12 @@ impl BlockDecoder {
                         kind,
                     }
                 })?;
-                Lzma2Decoder::with_caller_dic(prop, mem)?
+                Lzma2Decoder::with_caller_dic_and_probs(prop, mem, probs)?
             }
-            None => Lzma2Decoder::with_props(prop)?,
+            None => {
+                let dic = core::mem::take(&mut memory.dic);
+                Lzma2Decoder::with_used_buffers(prop, dic, probs)?
+            }
         };
         Ok(BlockDecoder {
             lzma2,
@@ -410,9 +424,37 @@ impl BlockDecoder {
     /// # Errors
     ///
     /// [`XzErrorKind::CheckMismatch`] if what was decoded does not match.
-    pub(crate) fn finish(self, stored: &[u8]) -> Result<BlockCheck, XzErrorKind> {
-        self.check.finish(stored)
+    ///
+    /// The buffers go back to `memory` either way.
+    pub(crate) fn finish(
+        self,
+        stored: &[u8],
+        memory: &mut ReaderMemory,
+    ) -> Result<BlockCheck, XzErrorKind> {
+        let BlockDecoder { lzma2, check, .. } = self;
+        give_back(lzma2, memory);
+        check.finish(stored)
     }
+
+    /// Ends the block wherever it stands, for its buffers.
+    pub(crate) fn release(self, memory: &mut ReaderMemory) {
+        give_back(self.lzma2, memory);
+    }
+}
+
+/// Puts a decoder's buffers where the next block's decoder looks for them. A
+/// dictionary on caller memory goes back to its allocator, and one `memory`
+/// held all along stays there.
+fn give_back(lzma2: Lzma2Decoder, memory: &mut ReaderMemory) {
+    #[cfg(feature = "kernel-ab")]
+    if !crate::kernel_ab::xz_keep_buffers() {
+        return;
+    }
+    let (dic, probs) = lzma2.into_buffers();
+    if dic.capacity() > memory.dic.capacity() {
+        memory.dic = dic;
+    }
+    memory.probs = probs;
 }
 
 #[cfg(test)]
@@ -461,6 +503,7 @@ mod tests {
             },
             None,
             &mut None,
+            &mut ReaderMemory::default(),
         )
         .unwrap()
     }
@@ -485,6 +528,7 @@ mod tests {
             },
             None,
             &mut None,
+            &mut ReaderMemory::default(),
         )
     }
 
@@ -518,7 +562,8 @@ mod tests {
         assert_eq!(got, original);
         let mut crc = crate::crc::Crc32::new();
         crc.update(&original);
-        dec.finish(&crc.finalize().to_le_bytes()).unwrap();
+        dec.finish(&crc.finalize().to_le_bytes(), &mut ReaderMemory::default())
+            .unwrap();
     }
 
     #[test]
@@ -555,7 +600,8 @@ mod tests {
                             );
                             let mut crc = crate::crc::Crc32::new();
                             crc.update(&original);
-                            dec.finish(&crc.finalize().to_le_bytes()).unwrap();
+                            dec.finish(&crc.finalize().to_le_bytes(), &mut ReaderMemory::default())
+                                .unwrap();
                         }
                     }
                 }
@@ -587,7 +633,10 @@ mod tests {
             let mut crc = crate::crc::Crc32::new();
             crc.update(&original);
             assert!(matches!(
-                dec.finish(&(crc.finalize() ^ 1).to_le_bytes()),
+                dec.finish(
+                    &(crc.finalize() ^ 1).to_le_bytes(),
+                    &mut ReaderMemory::default()
+                ),
                 Err(XzErrorKind::CheckMismatch)
             ));
         }

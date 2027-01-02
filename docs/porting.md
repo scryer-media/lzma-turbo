@@ -182,7 +182,7 @@ dependency. These are the call sites it has today and what each becomes:
 | liblzma call site | This crate |
 | --- | --- |
 | `xz_multistream_decoder(..., LZMA_CONCATENATED)` | `XzReader::new`, which reads every stream in the file by default. `XzOptions::with_concatenated(false)` is the single-stream form. |
-| `xz_parallel_decoder` / `lzma_stream_decoder_mt` with an `lzma_mt` builder | `XzParallelReader::with_options` over a `Read + Seek` source, or `XzAdaptiveDecoder` when the file is still arriving. `XzOptions` carries what `lzma_mt` carried: `threads`, `memory_limit`, `concatenated`. |
+| `xz_parallel_decoder` / `lzma_stream_decoder_mt` with an `lzma_mt` builder | `XzParallelReader::with_options` over a `Read + Seek` source, `XzParallelReader::with_source` over one that can be read at any offset, or `XzAdaptiveDecoder` when the file is still arriving. `XzOptions` carries what `lzma_mt` carried: `threads`, `memory_limit`, `concatenated`. |
 | `memlimit` on the `lzma_mt` builder | `XzOptions::with_memory_limit`. The difference in behaviour is deliberate: liblzma fails the decode when the limit is hit, and `XzParallelReader` *degrades the thread count to fit* it instead, decoding with fewer workers rather than not at all. |
 | `XZ_DECODER_MEMORY_LIMIT_BYTES` (128 MiB) | the same number, passed to `with_memory_limit`. A block's dictionary is clamped to the block's own declared uncompressed size, so `xz -9` files that liblzma would refuse under this limit decode. |
 | the process-wide `XZ_MT_DECODER_PERMIT` | `XzParallelReader::memory_estimate`, which reports what a decode will cost *before* it starts, so the permit can be reserved for the real figure instead of the worst case. |
