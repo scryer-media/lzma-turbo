@@ -540,3 +540,33 @@ fn encoding_by_position_reports_the_source() {
         }
     }
 }
+
+/// A block that has been pushed and waits for the rest of its batch has
+/// started the stream as much as one that has been written.
+#[test]
+fn a_queued_block_starts_the_stream() {
+    let data = mixed(150_000);
+    // Level 1 reads blocks through its window, level 6 copies them.
+    for level in [1, 6] {
+        let props = props(level).with_dict_size(1 << 16);
+        let make = || {
+            let mut enc = XzEncoder::new(&props).expect("props");
+            enc.set_block_size(50_000);
+            enc.set_threads(4);
+            enc
+        };
+        let mut enc = make();
+        enc.push(&data[..50_000]).expect("push");
+        let mut out = Vec::new();
+        let r = enc.encode_at(&data[50_000..], 0, 100_000, &mut out);
+        assert_eq!(r, Err(Error::Param), "level {level}");
+        assert!(out.is_empty(), "level {level}");
+        assert_eq!(enc.set_check(CheckType::None), Err(Error::Param));
+        assert_eq!(enc.set_filters(&[]), Err(Error::Param));
+
+        // Refused, and nothing lost: the pushes go on.
+        enc.push(&data[50_000..]).expect("push");
+        enc.finish().expect("finish");
+        assert!(enc.take_output() == pushed(&data, make), "level {level}");
+    }
+}

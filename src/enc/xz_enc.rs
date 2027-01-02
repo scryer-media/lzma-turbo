@@ -373,6 +373,11 @@ impl XzEncoder {
 
     /// Whether any input has gone in.
     fn started(&self) -> bool {
+        // A whole block waiting for its batch is in none of the others.
+        #[cfg(feature = "std")]
+        if !self.queue.is_empty() {
+            return true;
+        }
         !self.records.is_empty() || !self.pending.is_empty() || self.stream.is_some()
     }
 
