@@ -10,8 +10,8 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use lzma_turbo::{
     DrainStatus, Error, Lzma2AdaptiveDecoder, Lzma2MtOptions, Lzma2RunScanner, ReadAt,
@@ -1925,6 +1925,157 @@ fn a_failed_read_comes_back_with_the_sources_error() {
             let error = dec.take_read_error().expect("the source's error");
             assert_eq!(error.to_string(), "source marker");
             assert!(dec.take_read_error().is_none());
+        }
+    }
+}
+
+/// Fails the calling thread's read of byte `bad`, and holds every worker's
+/// reads back until it has.
+struct FailsTheCaller {
+    data: Vec<u8>,
+    caller: std::thread::ThreadId,
+    bad: u64,
+    failed: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl ReadAt for FailsTheCaller {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        if std::thread::current().id() != self.caller {
+            let failed = self.failed.lock().expect("lock");
+            drop(self.changed.wait_while(failed, |f| !*f).expect("wait"));
+        } else if (offset..offset + buf.len() as u64).contains(&self.bad) {
+            *self.failed.lock().expect("lock") = true;
+            self.changed.notify_all();
+            return Err(io::Error::other("source marker"));
+        }
+        self.data.as_slice().read_at(buf, offset)
+    }
+}
+
+/// A read that fails on the calling thread while the run before is still with
+/// a worker is reported after that run's output.
+#[test]
+fn a_failed_read_on_the_calling_thread_waits_for_the_runs_before_it() {
+    let runs = [1000, 6000].map(|len| copy_run(&pseudo_random(len, len as u64)));
+    let (packed, plain) = join_runs(&runs);
+    let second = runs[0].packed.len() as u64;
+    // In the run's first piece, past what reading its header covers, and after
+    // some of it has been decoded.
+    for (into, least) in [(90, 1000), (3000, 3000)] {
+        for limit in [300, usize::MAX] {
+            let mut dec = Lzma2AdaptiveDecoder::new(0, &opts(2, 4000)).expect("props");
+            let source = FailsTheCaller {
+                data: packed.clone(),
+                caller: std::thread::current().id(),
+                bad: second + into,
+                failed: Mutex::new(false),
+                changed: Condvar::new(),
+            };
+            dec.set_source(Arc::new(source), 0, u64::MAX, 100)
+                .expect("source");
+            let mut sink = Sink::default();
+            let error = loop {
+                match dec.drain_upto(limit, |off, b| sink.put(off, b)) {
+                    Ok(status) => assert_eq!(status, DrainStatus::Progress),
+                    Err(e) => break e,
+                }
+            };
+            let ctx = format!("into={into} limit={limit}");
+            assert_eq!(error, Error::Read, "{ctx}");
+            let got = sink.bytes();
+            assert!(got.len() >= least, "{ctx}: {} bytes", got.len());
+            assert!(plain.starts_with(&got), "{ctx}");
+            // The first run was a worker's.
+            assert_eq!(dec.chase_decoded_bytes(), got.len() as u64 - 1000, "{ctx}");
+            let error = dec.take_read_error().expect("the source's error");
+            assert_eq!(error.to_string(), "source marker");
+        }
+    }
+}
+
+/// Fed input leaves room for a charged dictionary from the first piece, by
+/// whichever way it is fed, and a limit too small for both still decodes.
+#[test]
+fn fed_input_leaves_room_for_a_charged_dictionary() {
+    const DICT: u64 = 4096;
+    const PIECE: usize = 1000;
+    // A piece and what keeping it costs.
+    const LEAST: u64 = DICT + PIECE as u64 + 256;
+    for sizes in [
+        &[6000][..],
+        &[1000, 6000, 1000],
+        &[500; 8],
+        &[3000, 200, 9000],
+    ] {
+        let runs: Vec<_> = sizes
+            .iter()
+            .zip(1..)
+            .map(|(&len, seed)| copy_run(&pseudo_random(len, seed)))
+            .collect();
+        let (packed, plain) = join_runs(&runs);
+        for (limit, threads) in [8000, 20_000, 5000, 1000]
+            .into_iter()
+            .flat_map(|l| [1usize, 2, 4].map(|t| (l, t)))
+        {
+            for (way, chase) in (0..3).flat_map(|w| [(w, true), (w, false)]) {
+                let ctx = format!("{sizes:?} limit={limit} threads={threads} {way} {chase}");
+                let most = LEAST.max(limit);
+                let mut dec = Lzma2AdaptiveDecoder::new(0, &opts(threads, limit)).expect("props");
+                dec.set_dictionary_charged(true);
+                dec.set_chase(chase);
+                let mut sink = Sink::default();
+                let mut pos = 0;
+                let mut turns = 0;
+                loop {
+                    while pos < packed.len() {
+                        let end = (pos + PIECE).min(packed.len());
+                        let piece = &packed[pos..end];
+                        let taken = match way {
+                            0 => dec.feed(piece).expect("feed"),
+                            1 => match dec.feed_owned(piece.to_vec()).expect("feed") {
+                                None => piece.len(),
+                                Some(_) => 0,
+                            },
+                            _ => {
+                                let lent = Arc::new(piece.to_vec());
+                                match dec.feed_shared(&lent, 0..lent.len()).expect("feed") {
+                                    None => piece.len(),
+                                    Some(_) => 0,
+                                }
+                            }
+                        };
+                        if taken == 0 {
+                            break;
+                        }
+                        pos += taken;
+                    }
+                    if pos == packed.len() {
+                        dec.end_of_input();
+                    }
+                    let status = dec.drain_upto(100, |off, b| sink.put(off, b));
+                    let dict = if dec.chase_decoded_bytes() > 0 {
+                        DICT
+                    } else {
+                        0
+                    };
+                    let held = dec.held_bytes() + dec.parked_bytes();
+                    assert!(held + dict <= most, "{ctx}: {held} and {dict}");
+                    match status.unwrap_or_else(|e| panic!("{ctx}: {e}")) {
+                        DrainStatus::Finished => break,
+                        DrainStatus::Progress => {}
+                        DrainStatus::NeedsMoreInput => {
+                            dec.wait_for_worker();
+                        }
+                    }
+                    turns += 1;
+                    assert!(turns < 10_000, "{ctx}: no progress");
+                }
+                assert!(sink.bytes() == plain, "{ctx}: other bytes");
+                if limit == 8000 && sizes.len() == 1 {
+                    assert!(dec.chase_decoded_bytes() > 0, "{ctx}");
+                }
+            }
         }
     }
 }

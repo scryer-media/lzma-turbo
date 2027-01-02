@@ -25,10 +25,16 @@ the whole run packed and unpacked, and a memory limit admits runs by that.
 `take_read_error` hands back the source's own error. Fed input behaves as it
 did.
 
+An error in a run `Lzma2AdaptiveDecoder` decodes on the calling thread, a
+failed read included, is reported after the output of the runs before it that
+workers still have, as a worker's error is. With `drain_upto` either is
+reported once the block a call stopped inside has been handed over in full.
+
 `Lzma2AdaptiveDecoder::set_dictionary_charged` counts the dictionary of runs
 decoded on the calling thread against the memory limit from when it is first
-needed, so that runs decoded by workers have the whole limit until then. Off
-by default.
+needed, so that runs decoded by workers have the whole limit until then. Fed
+input is taken only up to what the dictionary leaves of the limit. Off by
+default.
 
 `Lzma2Encoder::encode_at` encodes a range of a source that can be read at any
 offset. Each block thread reads its own block through the match finder's
@@ -54,6 +60,10 @@ the match finder's window where that is estimated to take less memory than
 holding a copy of the block, and the blocks are copied otherwise and with
 filters. The output is that of `push` and `finish`. `take_read_error` hands
 back the source's own error.
+
+`XzEncoder::set_check`, `set_filters` and `encode_at` return `Error::Param`
+once a whole block has been pushed, also while it waits for the rest of its
+parallel batch.
 
 `encode_xz` and `encode_xz_mt` compress unfiltered blocks from the caller's
 slice instead of copying each one first. The output is unchanged.
