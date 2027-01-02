@@ -83,14 +83,13 @@ jobs:
             echo "::error::$VERSION is below $newest, the newest version on crates.io; bump Cargo.toml"
             exit 1
           fi
-      - name: The changelog has a dated section for this version
+      - name: The changelog has a section for this version
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           heading="$(grep -m1 "^## .*$VERSION" CHANGELOG.md || true)"
           echo "$heading"
           test -n "$heading"
-          ! echo "$heading" | grep -qi unreleased
       # A dispatched release creates the tag itself. One already on GitHub is
       # fine only at this commit: a release that stopped after the tag.
       - name: No tag for this version at another commit

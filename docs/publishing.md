@@ -25,15 +25,15 @@ manually from `main`. Pushing a tag no longer starts a release.
 1. Prepare a pull request for `main` with these changes.
    - Set `version` in `Cargo.toml` and in `tools/lzma-bench/Cargo.toml`, and
      refresh `Cargo.lock`.
-   - Give the version's `CHANGELOG.md` heading its date,
-     `## 0.3.0 - 2026-09-17`.
+   - Head the version's `CHANGELOG.md` section `## 0.3.0`. A date or other
+     text after the version is optional.
    - Update the dependency lines in `README.md` if the major.minor changed.
    - Sign the commits and merge through a pull request. Wait for the `ci`
      push run on the exact `main` commit to pass, including `ci-complete`.
 2. Actions → `release` → Run workflow, branch `main`, `dry_run` left on. The
    run checks the package without publishing. It skips branches other than
-   `main`. It rejects a version below the newest on crates.io, a changelog section
-   missing or still marked unreleased, a tag `v<version>` at another commit,
+   `main`. It rejects a version below the newest on crates.io, a missing
+   changelog section, a tag `v<version>` at another commit,
    a commit whose `ci-complete` is not green, a public API change larger
    than the version bump (`cargo semver-checks`), and a crate that does not
    package.
